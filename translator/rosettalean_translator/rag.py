@@ -20,7 +20,7 @@ from __future__ import annotations
 import json
 import math
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -290,9 +290,10 @@ class MathlibIndex:
         """Return reuse candidates and explicit new-definition proposals."""
         candidates = self.search(nl_statement, limit=limit)
         if repo_index is not None:
-            repo_candidates = repo_index.search(nl_statement, limit=limit)
-            for candidate in repo_candidates:
-                candidate.__dict__["source"] = "repository"  # frozen dataclass: dict bypass for source tag
+            repo_candidates = [
+                replace(candidate, source="repository")
+                for candidate in repo_index.search(nl_statement, limit=limit)
+            ]
             candidates = _dedupe(candidates + repo_candidates)[:limit]
             known = {entry.name for entry in self.entries} | {entry.name for entry in repo_index.entries}
             vocab = self._vocab | repo_index._vocab
