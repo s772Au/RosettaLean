@@ -1,9 +1,0 @@
-Red-team P0/P1/P2 hardening + frozen contract v1.0
-
-P0: tokenizer identifier normalisation and interpolation tokenisation; admit/builtin_initialize/imports/attribute-extension/notation/variable/include/shadow blocklists; sorry-warning and kernel axiom-whitelist audit; kernel elaborated-type comparison; kernel_check sandbox whitelist fail-closed; diff fallback paths, copy-from parser, mode-only protected files, unconditional symlink rejection (diff, git index and container copy).
-
-P1: Mathlib cache preserved in the network-disabled sandbox with toolchain-locked image tags; Lean 4.36 package build fixes (trim/local/HashSet/no fuel limit) verified under WSL2; driver builds RosettaLeanMeta into a cache and injects LEAN_PATH without touching lakefiles; attribution budget/trivial folding and code-line blame filtering; claim expiry/tuple ordering/renew fix/bot grace plus Issue Form parsing; open_sorry pair allowance and registration-file exemption; [rsi] gates in lean_meta and the verify-mode action.
-
-P2: loopback proxy bypass in both transports, manifest-aware compiler selection, fork 202 polling, single-commit Git Data publishing with Contents fallback.
-
-Tests: 350 passed, 1 skipped (no local Lean toolchain). Lean extractor builds cleanly under Lean 4.36.0 in WSL2.
