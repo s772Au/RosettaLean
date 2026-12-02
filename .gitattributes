@@ -1,0 +1,15 @@
+# Normalise line endings so shell scripts and Lean sources stay LF on every platform.
+* text=auto eol=lf
+
+*.sh text eol=lf
+*.py text eol=lf
+*.lean text eol=lf
+*.toml text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.json text eol=lf
+*.md text eol=lf
+
+*.png binary
+*.jpg binary
+*.gif binary
