@@ -1,0 +1,46 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# Node (client plugin / tooling experiments)
+node_modules/
+
+# Lean / Lake build artefacts
+.lake/
+lake-packages/
+*.olean
+*.ilean
+*.trace
+*.hash
+
+# RosettaLean runtime artefacts
+/trajectories/
+/dag/
+.rosettalean/reports/
+.rosettalean/cache/
+.rosettalean/tmp/
+*.trajectory.jsonl.tmp
+local-dag-*.json
+
+# Worker secrets: NEVER commit local credentials
+rosettalean-worker.toml
+.rosettalean/worker.toml
+.env
+.env.*
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

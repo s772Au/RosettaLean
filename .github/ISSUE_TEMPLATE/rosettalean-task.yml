@@ -1,0 +1,62 @@
+name: RosettaLean task
+description: Claim a missing formal proof with the /claim protocol
+title: "[task] "
+labels: ["status:open"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This issue follows the RosettaLean /claim protocol. A worker claims it by
+        commenting `/claim <worker-id>` and waits for the referee lease before starting.
+  - type: input
+    id: theorem_id
+    attributes:
+      label: Theorem id
+      description: Stable id matching the paired file (e.g. openpolymath.number_theory.infinitude_of_primes)
+      placeholder: openpolymath.<domain>.<name>
+    validations:
+      required: true
+  - type: input
+    id: lean_name
+    attributes:
+      label: Lean declaration name
+      description: Fully qualified declaration to prove (optional if the module has a single placeholder)
+      placeholder: OpenPolymath.NumberTheory.infinitude_of_primes
+    validations:
+      required: false
+  - type: input
+    id: lean_file
+    attributes:
+      label: Paired Lean file
+      placeholder: theorems/number_theory/infinitude_of_primes.lean
+    validations:
+      required: true
+  - type: textarea
+    id: statement
+    attributes:
+      label: Natural-language statement
+      description: The informal statement a reader should be able to understand without Lean.
+    validations:
+      required: true
+  - type: input
+    id: source_ref
+    attributes:
+      label: Source reference
+      description: Book/section, paper or arXiv identifier.
+      placeholder: Euclid, Elements IX.20
+    validations:
+      required: true
+  - type: markdown
+    attributes:
+      value: |
+        After submitting, maintainers insert the machine-readable block:
+
+        ```
+        <!-- rosettalean:meta
+        theorem_id: openpolymath.<domain>.<name>
+        lean_file: theorems/<domain>/<name>.lean
+        lean_name: <Qualified.Name>          # optional
+        statement: "..."
+        source_ref: "..."
+        -->
+        ```

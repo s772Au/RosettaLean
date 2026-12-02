@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    name: Python ${{ matrix.python }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+      - name: Test
+        run: pytest -q
+      - name: Protocol schemas self-check
+        run: |
+          rosettalean-verify manifest --config spec/rosettalean.example.toml
+          rosettalean-verify schema spec/schemas/dag.schema.json spec/examples/dag/number_theory__infinitude_of_primes.json
+          rosettalean-meta validate --dag spec/examples/dag/number_theory__infinitude_of_primes.json
+
+  lean-meta:
+    name: Lean extractor build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install elan
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o /tmp/elan-init.sh
+          sh /tmp/elan-init.sh -y --default-toolchain "$(cat lean_meta/lean-toolchain)"
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Build RosettaLeanMeta
+        working-directory: lean_meta
+        run: |
+          lake build
+          lake env lean RosettaLeanMeta.lean
+
+  action-scripts:
+    name: Action scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: python -m pip install -e ".[dev]"
+      - name: Run action script tests
+        run: pytest tests/test_action.py -q

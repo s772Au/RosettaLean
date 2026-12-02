@@ -1,0 +1,121 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://rosettalean.org/schemas/rosettalean.schema.json",
+  "title": "rosettalean.toml",
+  "description": "Project manifest every downstream repository must provide at its root. The TOML document is decoded to a JSON data model and validated against this schema. Unknown top-level sections are rejected to keep the protocol closed and machine-checkable.",
+  "type": "object",
+  "required": ["schema_version", "project", "lean", "paths", "collaboration"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1.0",
+      "description": "Protocol version of this manifest."
+    },
+    "project": {
+      "type": "object",
+      "required": ["name", "joint_attribution"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "description": { "type": "string", "maxLength": 2000 },
+        "joint_attribution": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "Institution-level signature appended after every contributor list, e.g. 'The OpenPolymath Collaboration'."
+        },
+        "homepage": { "type": "string", "format": "uri" },
+        "license": { "type": "string", "default": "Apache-2.0" }
+      }
+    },
+    "lean": {
+      "type": "object",
+      "required": ["toolchain", "mathlib_revision"],
+      "additionalProperties": false,
+      "properties": {
+        "toolchain": {
+          "type": "string",
+          "pattern": "^leanprover/lean4:v[0-9]+[^\\s]*$",
+          "description": "Lean 4 toolchain string, identical to the value in lean-toolchain."
+        },
+        "mathlib_revision": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Pinned Mathlib revision (tag or commit) used by lake-manifest.json."
+        },
+        "lakefile": { "type": "string", "enum": ["lakefile.toml", "lakefile.lean"], "default": "lakefile.toml" }
+      }
+    },
+    "paths": {
+      "type": "object",
+      "required": ["theorems_root"],
+      "additionalProperties": false,
+      "properties": {
+        "theorems_root": { "type": "string", "minLength": 1, "pattern": "^[^/]+$", "description": "Directory holding paired .lean/.md modules, e.g. 'theorems'." },
+        "trajectory_root": { "type": "string", "minLength": 1, "default": "trajectories" },
+        "dag_root": { "type": "string", "minLength": 1, "default": "dag" }
+      }
+    },
+    "collaboration": {
+      "type": "object",
+      "required": ["claim_timeout_hours"],
+      "additionalProperties": false,
+      "properties": {
+        "claim_timeout_hours": { "type": "number", "minimum": 0.25, "maximum": 168, "default": 2 },
+        "claim_label": { "type": "string", "default": "claimed" },
+        "open_label": { "type": "string", "default": "status:open" },
+        "verified_label": { "type": "string", "default": "status:verified" },
+        "protected_files": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 },
+          "description": "Glob patterns no ordinary contributor PR may modify."
+        },
+        "require_maintainer_for_protected_files": { "type": "boolean", "default": true },
+        "maintainer_handles": { "type": "array", "items": { "type": "string" }, "default": [] }
+      }
+    },
+    "attribution": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "weights": {
+          "type": "object",
+          "required": ["direct_reference", "compression", "depth", "reuse"],
+          "additionalProperties": false,
+          "properties": {
+            "direct_reference": { "type": "number", "minimum": 0, "maximum": 1 },
+            "compression": { "type": "number", "minimum": 0, "maximum": 1 },
+            "depth": { "type": "number", "minimum": 0, "maximum": 1 },
+            "reuse": { "type": "number", "minimum": 0, "maximum": 1 }
+          }
+        },
+        "max_proof_nodes": { "type": "integer", "minimum": 1, "default": 250000 },
+        "min_score": { "type": "number", "minimum": 0, "default": 1.0 },
+        "round_decimals": { "type": "integer", "minimum": 0, "maximum": 6, "default": 2 },
+        "include_joint_attribution": { "type": "boolean", "default": true }
+      }
+    },
+    "verifier": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "compile_timeout_seconds": { "type": "integer", "minimum": 10, "maximum": 21600, "default": 900 },
+        "memory_limit": { "type": "string", "pattern": "^(\\d+)(m|g)$", "default": "4g" },
+        "cpu_limit": { "type": "number", "minimum": 0.1, "maximum": 64, "default": 2.0 },
+        "pids_limit": { "type": "integer", "minimum": 16, "default": 256 },
+        "docker_image": { "type": "string", "default": "rosettalean/verifier:0.1.0" }
+      }
+    },
+    "worker": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "poll_interval_seconds": { "type": "integer", "minimum": 1, "maximum": 3600, "default": 30 },
+        "poll_timeout_seconds": { "type": "integer", "minimum": 10, "maximum": 86400, "default": 900 },
+        "max_repair_rounds": { "type": "integer", "minimum": 0, "maximum": 10, "default": 3 }
+      }
+    }
+  }
+}

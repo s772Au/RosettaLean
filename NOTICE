@@ -1,0 +1,12 @@
+RosettaLean
+Copyright 2026 The RosettaLean Authors
+
+This product includes software developed by the RosettaLean project
+(https://github.com/rosettalean/rosettalean).
+
+RosettaLean is an open protocol and tooling layer for bilingual natural
+language / Lean 4 formalization workflows. It contains no bundled
+mathematical corpus; downstream repositories (for example the
+OpenPolymath collaboration) own their corpora and their attribution.
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).

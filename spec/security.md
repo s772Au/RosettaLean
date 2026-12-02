@@ -1,0 +1,109 @@
+# Zero-trust admission policy for Lean patches
+
+Externally submitted `.lean` patches are **hostile input**. They are text that, if handed
+to `lake env lean`, executes arbitrary code during elaboration. Therefore RosettaLean never
+compiles an untrusted patch before a static preflight has proven the patch contains no
+admissible escape hatch, and never compiles it outside a network-denied, resource-bounded
+sandbox.
+
+## 1. Admission pipeline
+
+```
+ PR diff
+   |
+   v
+ [1] path policy        -- ordinary contributors may not touch protected files
+   |
+   v
+ [2] static preflight   -- token-level scan of changed .lean lines and added files
+   |
+   v
+ [3] signature pinning  -- theorem statements at merge-base vs PR head
+   |
+   v
+ [4] sandbox kernel check -- docker: --network=none, read-only mounts, rlimits
+   |
+   v
+ [5] pair conformance   -- .md updated, frontmatter valid, trajectory hash agrees
+   |
+   v
+ [6] attribution refresh -- generated contributor block must match the engine output
+```
+
+Any failing stage is a hard failure; stages 1-3 run before anything is compiled.
+
+## 2. Static preflight rules
+
+Matching is performed on a **Lean token stream**, not on raw substrings. Line comments
+(`--`), nested block comments (`/- -/`) and string/char literals are removed before
+matching, and identifiers are matched on token boundaries. Consequence: the word `sorry`
+in a docstring is fine, an identifier `sorry_free` is fine, but a tactic `sorry` is not.
+
+### 2.1 Mathematical-reliability violations
+
+| Token / construct | Why rejected |
+| --- | --- |
+| `sorry` | admits the goal; the module is not proved |
+| `sorryAx` | explicit application of the unsound axiom |
+| `axiom` | introduces a new global assumption |
+| `opaque` | hides a definition body from the kernel's reduction |
+| `native_decide` | trusts an unverified native oracle for `Decidable` instances |
+| `unsafe` | leaves the safe fragment |
+| `partial` | admits non-terminating definitions |
+| `implemented_by` | replaces the kernel-visible body with opaque code |
+| `@[extern ...]` | binds a declaration to a host-language implementation |
+
+### 2.2 Compile-time code execution
+
+| Token / construct | Why rejected |
+| --- | --- |
+| `#eval`, `#eval!` | executes a term while elaborating |
+| `#run_cmd` | runs a shell command while elaborating |
+| any name starting with `IO.` | arbitrary side effects from a proof file |
+| any name starting with `System.` | process, filesystem and environment access |
+| `elab`, `elab_rules` | custom elaborator = arbitrary compile-time code |
+| `macro`, `macro_rules` | custom macro = arbitrary syntax transformation |
+| `syntax`, `declare_syntax_cat` | custom parser surface that feeds macros/elaborators |
+
+### 2.3 Path policy
+
+Ordinary contributor PRs (author not in `collaboration.maintainer_handles` and PR author
+association not `OWNER`/`MEMBER` when the API is authoritative) may not modify:
+
+`.github/**`, `lakefile.toml`, `lakefile.lean`, `lake-manifest.json`, `lean-toolchain`,
+`rosettalean.toml`, plus every glob in `collaboration.protected_files`.
+
+Renames *and* copies are checked against the same policy using both sides of the rename.
+
+## 3. Statement pinning
+
+The verifier extracts every `theorem`/`lemma` signature in the target file at the PR merge
+base, normalises whitespace and comments, and requires every base signature that still
+exists at the head to be **token-identical**. Adding declarations is allowed; deleting one,
+weakening its hypothesis, or strengthening its conclusion is a
+`statement_tampered` violation. Proof bodies are free to change.
+
+## 4. Sandbox requirements
+
+The kernel check runs in a container with:
+
+* `--network=none` (no DNS, no egress);
+* the repository mounted **read-only** at `/src`; the build copy lives in a tmpfs;
+* `--memory`, `--cpus`, `--pids-limit`, wall-clock timeout;
+* `--read-only` root filesystem, `--cap-drop=ALL`, `--security-opt=no-new-privileges`;
+* a non-root user;
+* no host secret mounted, no token in the environment.
+
+Only the changed modules and their transitive in-repo imports are elaborated. Mathlib is
+restored from a pre-built cache (`lake exe cache get`) before the sandbox starts; the
+sandbox itself performs no download.
+
+## 5. Residual risk
+
+* Lean kernel bugs (e.g. unsound `Quot`/universe bugs) are out of scope; RosettaLean
+  inherits the kernel's trust model.
+* A proof that is *mathematically* correct but undesirably verbose is not rejected by design;
+  the attribution engine instead applies a compression/bloat guard so volume cannot buy
+  authorship.
+* Repositories that disable stage 4 accept compile-time risk explicitly via a maintainer
+  override recorded in the PR thread; the Action still runs stages 1-3 and 5-6.

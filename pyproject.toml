@@ -1,0 +1,56 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rosettalean"
+version = "0.1.0"
+description = "Bidirectional Natural Language <-> Lean 4 translation, Proof DAG attribution and zero-server edge worker tooling"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "Apache-2.0" }
+authors = [{ name = "The RosettaLean Authors" }]
+keywords = ["lean4", "mathlib", "formalization", "dependecy-graph", "attribution", "github-native"]
+classifiers = [
+  "License :: OSI Approved :: Apache Software License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Scientific/Engineering :: Mathematics",
+]
+dependencies = [
+  "PyYAML>=6.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+rosettalean-verify = "rosettalean_verifier.cli:main"
+rosettalean-cli = "rosettalean_worker.cli:main"
+rosettalean-translate = "rosettalean_translator.cli:main"
+rosettalean-meta = "rosettalean_meta.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/rosettalean/rosettalean"
+Specification = "https://github.com/rosettalean/rosettalean/tree/main/spec"
+
+[tool.setuptools]
+package-dir = { "" = "." }
+
+[tool.setuptools.packages.find]
+where = ["verifier", "translator", "worker", "lean_meta"]
+include = ["rosettalean_*"]
+
+[tool.setuptools.package-data]
+rosettalean_verifier = ["schemas/*.json"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+filterwarnings = ["error::DeprecationWarning:rosettalean_.*"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"

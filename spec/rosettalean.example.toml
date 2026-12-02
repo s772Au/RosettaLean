@@ -1,0 +1,64 @@
+# rosettalean.toml -- example manifest for a downstream repository.
+# Copy this file to the root of your repository and validate it with:
+#   rosettalean-verify manifest --config rosettalean.toml
+# The decoded TOML document is validated against spec/schemas/rosettalean.schema.json.
+
+schema_version = "1.0"
+
+[project]
+name = "openpolymath"
+description = "A GitHub-native, zero-server mathematical collaboration built on paired natural language and Lean 4 artifacts."
+joint_attribution = "The OpenPolymath Collaboration"
+homepage = "https://github.com/OpenPolymath/openpolymath"
+license = "Apache-2.0"
+
+[lean]
+toolchain = "leanprover/lean4:v4.19.0"
+mathlib_revision = "v4.19.0"
+lakefile = "lakefile.toml"
+
+[paths]
+theorems_root = "theorems"
+trajectory_root = "trajectories"
+dag_root = "dag"
+
+[collaboration]
+claim_timeout_hours = 2
+claim_label = "claimed"
+open_label = "status:open"
+verified_label = "status:verified"
+require_maintainer_for_protected_files = true
+maintainer_handles = ["openpolymath-maintainers"]
+protected_files = [
+  ".github/**",
+  "lakefile.toml",
+  "lakefile.lean",
+  "lake-manifest.json",
+  "lean-toolchain",
+  "rosettalean.toml",
+  "scripts/**",
+]
+
+[attribution.weights]
+direct_reference = 0.25
+compression = 0.30
+depth = 0.20
+reuse = 0.25
+
+[attribution]
+max_proof_nodes = 250000
+min_score = 1.0
+round_decimals = 2
+include_joint_attribution = true
+
+[verifier]
+compile_timeout_seconds = 900
+memory_limit = "4g"
+cpu_limit = 2.0
+pids_limit = 256
+docker_image = "rosettalean/verifier:0.1.0"
+
+[worker]
+poll_interval_seconds = 30
+poll_timeout_seconds = 900
+max_repair_rounds = 3

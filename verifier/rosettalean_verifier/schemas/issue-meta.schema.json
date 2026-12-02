@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://rosettalean.org/schemas/issue-meta.schema.json",
+  "title": "rosettalean:meta issue block",
+  "description": "The YAML payload between <!-- rosettalean:meta ... --> markers in a task issue body.",
+  "type": "object",
+  "required": ["theorem_id", "lean_file", "statement", "source_ref"],
+  "additionalProperties": false,
+  "properties": {
+    "theorem_id": { "type": "string", "minLength": 3, "maxLength": 240 },
+    "lean_file": { "type": "string", "minLength": 1 },
+    "lean_name": { "type": "string", "minLength": 3, "maxLength": 240 },
+    "statement": { "type": "string", "minLength": 1 },
+    "source_ref": { "type": "string", "minLength": 1 },
+    "title": { "type": "string", "minLength": 1 },
+    "domain": { "type": "string", "pattern": "^[a-z0-9_]+$" },
+    "dependencies": {
+      "type": "array",
+      "items": {
+        "oneOf": [
+          { "type": "string", "minLength": 1 },
+          {
+            "type": "object",
+            "required": ["name"],
+            "additionalProperties": false,
+            "properties": {
+              "name": { "type": "string", "minLength": 1 },
+              "layer": { "type": "string", "enum": ["infrastructure", "project"] },
+              "module": { "type": "string" }
+            }
+          }
+        ]
+      }
+    },
+    "priority": { "type": "string", "enum": ["low", "normal", "high"] },
+    "claim_timeout_hours": { "type": "number", "minimum": 0.25, "maximum": 168 }
+  }
+}

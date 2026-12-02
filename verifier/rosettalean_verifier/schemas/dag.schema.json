@@ -1,0 +1,102 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://rosettalean.org/schemas/dag.schema.json",
+  "title": "RosettaLean Proof DAG",
+  "description": "Artifact emitted by lean_meta and consumed by the attribution engine, the informalizer and CI. Edges point from a declaration to the constants its statement or proof term references.",
+  "type": "object",
+  "required": ["schema_version", "target", "generator", "generated_at", "nodes", "edges", "roots", "sbom", "metrics"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": { "type": "string", "const": "1.0" },
+    "target": {
+      "type": "object",
+      "required": ["name", "kind"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "kind": { "type": "string", "enum": ["theorem", "lemma", "definition", "example", "unknown"] },
+        "module": { "type": "string" },
+        "source_file": { "type": "string" },
+        "statement": { "type": "string" },
+        "statement_hash": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+      }
+    },
+    "generator": {
+      "type": "object",
+      "required": ["backend", "version"],
+      "additionalProperties": false,
+      "properties": {
+        "backend": { "type": "string", "enum": ["lean-meta", "source-heuristic"] },
+        "version": { "type": "string" },
+        "toolchain": { "type": "string" }
+      }
+    },
+    "generated_at": { "type": "string", "format": "date-time" },
+    "nodes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "kind", "layer", "expr_size", "statement_size", "proof_size", "depth", "fanout", "declared_in_repo", "is_root"],
+        "additionalProperties": false,
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "short": { "type": "string" },
+          "kind": { "type": "string", "enum": ["theorem", "definition", "inductive", "constructor", "recursor", "axiom", "opaque", "quot", "unknown"] },
+          "layer": { "type": "string", "enum": ["project", "infrastructure"] },
+          "module": { "type": ["string", "null"] },
+          "declared_in_repo": { "type": "boolean" },
+          "expr_size": { "type": "integer", "minimum": 0 },
+          "statement_size": { "type": "integer", "minimum": 0 },
+          "proof_size": { "type": "integer", "minimum": 0 },
+          "depth": { "type": "integer", "minimum": 0 },
+          "fanout": { "type": "integer", "minimum": 0 },
+          "is_root": { "type": "boolean" },
+          "depends_on": { "type": "array", "items": { "type": "string" } }
+        }
+      }
+    },
+    "edges": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["from", "to", "kind"],
+        "additionalProperties": false,
+        "properties": {
+          "from": { "type": "string" },
+          "to": { "type": "string" },
+          "kind": { "type": "string", "enum": ["value", "type", "both"] }
+        }
+      }
+    },
+    "roots": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+    "sbom": {
+      "type": "object",
+      "required": ["infrastructure", "project"],
+      "additionalProperties": false,
+      "properties": {
+        "infrastructure": {
+          "type": "array",
+          "description": "External/Mathlib material referenced but never attributed to a contributor.",
+          "items": { "type": "string" }
+        },
+        "project": {
+          "type": "array",
+          "description": "In-repository declarations eligible for attribution.",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "metrics": {
+      "type": "object",
+      "required": ["node_count", "edge_count", "infrastructure_count", "project_count", "max_depth"],
+      "additionalProperties": false,
+      "properties": {
+        "node_count": { "type": "integer", "minimum": 1 },
+        "edge_count": { "type": "integer", "minimum": 0 },
+        "infrastructure_count": { "type": "integer", "minimum": 0 },
+        "project_count": { "type": "integer", "minimum": 0 },
+        "max_depth": { "type": "integer", "minimum": 0 }
+      }
+    }
+  }
+}

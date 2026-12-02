@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://rosettalean.org/schemas/trajectory.schema.json",
+  "title": "RosettaLean trajectory JSONL record",
+  "description": "Each line of a trajectories/<id>.jsonl file is one record matching this union. The first line MUST be a header record; every later line MUST be an event record. Trajectories are append-only evidence of how a statement was produced and are addressed by sha256 over the raw file bytes.",
+  "oneOf": [
+    {
+      "title": "header",
+      "type": "object",
+      "required": ["kind", "schema_version", "id", "created_at", "task"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": { "type": "string", "const": "trajectory_header" },
+        "schema_version": { "type": "string", "const": "1.0" },
+        "id": { "type": "string", "minLength": 3, "maxLength": 240 },
+        "created_at": { "type": "string", "format": "date-time" },
+        "task": {
+          "type": "object",
+          "required": ["type"],
+          "additionalProperties": false,
+          "properties": {
+            "type": { "type": "string", "enum": ["nl2lean", "lean2nl", "repair"] },
+            "issue": { "type": "integer", "minimum": 1 },
+            "lean_file": { "type": "string" },
+            "provider": { "type": "string" },
+            "models": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "reasoning": { "type": "string" },
+                "execution": { "type": "string" }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "title": "event",
+      "type": "object",
+      "required": ["kind", "seq", "ts", "event", "data"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": { "type": "string", "const": "event" },
+        "seq": { "type": "integer", "minimum": 0 },
+        "ts": { "type": "string", "format": "date-time" },
+        "event": {
+          "type": "string",
+          "enum": ["retrieval", "alignment", "prompt", "completion", "preflight", "compile", "repair", "verdict", "document", "write", "error"]
+        },
+        "data": { "type": "object" }
+      }
+    }
+  ]
+}

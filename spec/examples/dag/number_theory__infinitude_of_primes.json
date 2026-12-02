@@ -1,0 +1,69 @@
+{
+  "schema_version": "1.0",
+  "target": {
+    "name": "OpenPolymath.NumberTheory.infinitude_of_primes",
+    "kind": "theorem",
+    "module": "theorems.number_theory.infinitude_of_primes",
+    "source_file": "theorems/number_theory/infinitude_of_primes.lean",
+    "statement": "∀ (n : Nat), ∃ p, n < p ∧ p.Prime"
+  },
+  "generator": { "backend": "source-heuristic", "version": "0.1.0", "toolchain": "leanprover/lean4:v4.19.0" },
+  "generated_at": "2026-02-01T00:00:00Z",
+  "nodes": [
+    {
+      "id": "OpenPolymath.NumberTheory.infinitude_of_primes",
+      "short": "infinitude_of_primes",
+      "kind": "theorem",
+      "layer": "project",
+      "module": "theorems.number_theory.infinitude_of_primes",
+      "declared_in_repo": true,
+      "expr_size": 14,
+      "statement_size": 8,
+      "proof_size": 6,
+      "depth": 0,
+      "fanout": 2,
+      "is_root": true,
+      "depends_on": ["OpenPolymath.NumberTheory.exists_prime_gt"]
+    },
+    {
+      "id": "OpenPolymath.NumberTheory.exists_prime_gt",
+      "short": "exists_prime_gt",
+      "kind": "theorem",
+      "layer": "project",
+      "module": "theorems.number_theory.infinitude_of_primes",
+      "declared_in_repo": true,
+      "expr_size": 24,
+      "statement_size": 10,
+      "proof_size": 14,
+      "depth": 1,
+      "fanout": 1,
+      "is_root": false,
+      "depends_on": ["Nat.exists_infinite_primes"]
+    },
+    {
+      "id": "Nat.exists_infinite_primes",
+      "short": "exists_infinite_primes",
+      "kind": "theorem",
+      "layer": "infrastructure",
+      "module": "Mathlib.Data.Nat.Prime.Infinite",
+      "declared_in_repo": false,
+      "expr_size": 9,
+      "statement_size": 9,
+      "proof_size": 0,
+      "depth": 2,
+      "fanout": 0,
+      "is_root": false,
+      "depends_on": []
+    }
+  ],
+  "edges": [
+    { "from": "OpenPolymath.NumberTheory.infinitude_of_primes", "to": "OpenPolymath.NumberTheory.exists_prime_gt", "kind": "value" },
+    { "from": "OpenPolymath.NumberTheory.exists_prime_gt", "to": "Nat.exists_infinite_primes", "kind": "value" }
+  ],
+  "roots": ["OpenPolymath.NumberTheory.infinitude_of_primes"],
+  "sbom": {
+    "infrastructure": ["Nat.exists_infinite_primes"],
+    "project": ["OpenPolymath.NumberTheory.exists_prime_gt", "OpenPolymath.NumberTheory.infinitude_of_primes"]
+  },
+  "metrics": { "node_count": 3, "edge_count": 2, "infrastructure_count": 1, "project_count": 2, "max_depth": 2 }
+}

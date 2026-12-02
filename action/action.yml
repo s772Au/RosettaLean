@@ -1,0 +1,245 @@
+name: RosettaLean Verify
+description: >-
+  Network-denied admission for zero-server mathematics repositories: static policy
+  preflight, Mathlib-cache-aware kernel check, statement pinning, paired-document
+  conformance, Proof DAG extraction and an attribution preview comment.
+author: The RosettaLean Authors
+branding:
+  icon: check-circle
+  color: purple
+
+inputs:
+  token:
+    description: GitHub token used to read PR metadata and post the attribution comment.
+    required: false
+    default: ${{ github.token }}
+  config:
+    description: Path to rosettalean.toml inside the consumer repository.
+    required: false
+    default: rosettalean.toml
+  base-sha:
+    description: Merge-base revision for statement pinning.
+    required: false
+    default: ${{ github.event.pull_request.base.sha }}
+  head-sha:
+    description: Head revision of the pull request.
+    required: false
+    default: ${{ github.event.pull_request.head.sha }}
+  python-version:
+    description: Python interpreter version for the tooling.
+    required: false
+    default: "3.11"
+  setup-toolchain:
+    description: Install the pinned Lean toolchain with elan when lake is unavailable.
+    required: false
+    default: "true"
+  mathlib-cache:
+    description: Restore the Mathlib build cache (lake exe cache get on a cache miss).
+    required: false
+    default: "true"
+  sandbox:
+    description: Kernel-check backend ("docker" for the isolated container, "local" for development only, "auto").
+    required: false
+    default: docker
+  allow-local-sandbox:
+    description: Accept the non-isolated local backend (development/dry-run only).
+    required: false
+    default: "false"
+  build-image:
+    description: Build the verifier sandbox image locally when it is not present.
+    required: false
+    default: "true"
+  image:
+    description: Verifier sandbox image reference.
+    required: false
+    default: rosettalean/verifier:0.1.0
+  attribution-comment:
+    description: Post/update the attribution preview comment on the pull request.
+    required: false
+    default: "true"
+  attribution-comment-mode:
+    description: '"post" fails the job on comment errors; "best-effort" only warns.'
+    required: false
+    default: best-effort
+  verify-attribution:
+    description: Fail the job when the generated contributor block is out of date.
+    required: false
+    default: "false"
+  report-dir:
+    description: Directory where machine-readable reports are written.
+    required: false
+    default: .rosettalean/reports
+
+outputs:
+  report:
+    description: Path to the combined JSON admission report.
+    value: ${{ steps.combine.outputs.report }}
+  attribution:
+    description: Path to the attribution JSON report.
+    value: ${{ steps.attribution.outputs.attribution }}
+  contributor-block:
+    description: Path to the rendered contributor block.
+    value: ${{ steps.attribution.outputs.contributor_block }}
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Install RosettaLean tooling
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        python -m pip install --quiet --upgrade pip
+        python -m pip install --quiet "$ACTION_PATH/.."
+        rosettalean-verify --version
+        rosettalean-meta --version
+
+    - name: Prepare pull-request diff
+      id: diff
+      shell: bash
+      env:
+        BASE_SHA: ${{ inputs.base-sha }}
+        HEAD_SHA: ${{ inputs.head-sha }}
+        REPORT_DIR: ${{ inputs.report-dir }}
+      run: |
+        set -euo pipefail
+        mkdir -p "$REPORT_DIR"
+        if [ -z "${BASE_SHA:-}" ] || [ -z "${HEAD_SHA:-}" ]; then
+          echo "not a pull_request event; skipping diff-based stages"
+          : > "$REPORT_DIR/change.diff"
+          echo "is_pr=false" >> "$GITHUB_OUTPUT"
+        else
+          git diff --no-color --no-ext-diff --find-renames "$BASE_SHA"..."$HEAD_SHA" > "$REPORT_DIR/change.diff"
+          git diff --name-only --find-renames "$BASE_SHA"..."$HEAD_SHA" > "$REPORT_DIR/changed-files.txt"
+          echo "is_pr=true" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Static admission (policy, pinning, paired documents)
+      shell: bash
+      env:
+        REPORT_DIR: ${{ inputs.report-dir }}
+        CONFIG: ${{ inputs.config }}
+        BASE_SHA: ${{ inputs.base-sha }}
+        IS_PR: ${{ steps.diff.outputs.is_pr }}
+        PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        python "$ACTION_PATH/scripts/static_admission.py"
+
+    - name: Install pinned Lean toolchain
+      if: inputs.setup-toolchain == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        if command -v lake >/dev/null 2>&1; then
+          echo "lake already available: $(lake --version)"
+          exit 0
+        fi
+        if [ ! -f lean-toolchain ]; then
+          echo "no lean-toolchain file; skipping toolchain setup"
+          exit 0
+        fi
+        curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o /tmp/elan-init.sh
+        sh /tmp/elan-init.sh -y --default-toolchain "$(cat lean-toolchain)"
+        echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+    - name: Restore Lake cache
+      id: lake-cache
+      if: inputs.mathlib-cache == 'true' && inputs.setup-toolchain == 'true'
+      uses: actions/cache@v4
+      with:
+        path: |
+          .lake
+          ~/.elan
+        key: rosettalean-lake-${{ runner.os }}-${{ hashFiles('lean-toolchain', 'lake-manifest.json', 'lakefile.toml', 'lakefile.lean') }}
+        restore-keys: |
+          rosettalean-lake-${{ runner.os }}-
+
+    - name: Fetch Mathlib cache on miss
+      if: inputs.mathlib-cache == 'true' && steps.lake-cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        if [ -f lakefile.toml ] || [ -f lakefile.lean ]; then
+          lake exe cache get || echo "::warning::lake exe cache get failed; the sandbox will compile without cache"
+        fi
+
+    - name: Build verifier sandbox image
+      if: inputs.sandbox == 'docker' && inputs.build-image == 'true'
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        if docker image inspect "$IMAGE" >/dev/null 2>&1; then
+          echo "sandbox image $IMAGE already present"
+        else
+          docker build -t "$IMAGE" "$ACTION_PATH/../verifier"
+        fi
+
+    - name: Network-denied kernel check
+      id: kernel
+      shell: bash
+      env:
+        REPORT_DIR: ${{ inputs.report-dir }}
+        CONFIG: ${{ inputs.config }}
+        SANDBOX: ${{ inputs.sandbox }}
+        ALLOW_LOCAL: ${{ inputs.allow-local-sandbox }}
+        IMAGE: ${{ inputs.image }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        python "$ACTION_PATH/scripts/kernel_check.py"
+
+    - name: Proof DAG and attribution preview
+      id: attribution
+      shell: bash
+      env:
+        REPORT_DIR: ${{ inputs.report-dir }}
+        CONFIG: ${{ inputs.config }}
+        BASE_SHA: ${{ inputs.base-sha }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        python "$ACTION_PATH/scripts/attribution.py"
+
+    - name: Post attribution preview comment
+      if: always() && inputs.attribution-comment == 'true' && github.event_name == 'pull_request' && github.event.pull_request.number
+      shell: bash
+      env:
+        REPORT_DIR: ${{ inputs.report-dir }}
+        TOKEN: ${{ inputs.token }}
+        MODE: ${{ inputs.attribution-comment-mode }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        REPOSITORY: ${{ github.repository }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        python "$ACTION_PATH/scripts/comment.py"
+
+    - name: Combine reports
+      id: combine
+      if: always()
+      shell: bash
+      env:
+        REPORT_DIR: ${{ inputs.report-dir }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        python "$ACTION_PATH/scripts/combine.py"
+
+    - name: Upload admission artifacts
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: rosettalean-reports
+        path: ${{ inputs.report-dir }}
+        if-no-files-found: warn

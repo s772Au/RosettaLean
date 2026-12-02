@@ -1,0 +1,97 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://rosettalean.org/schemas/frontmatter.schema.json",
+  "title": "Paired Markdown YAML frontmatter",
+  "description": "Frontmatter required at the top of every theorems/<domain>/<name>.md file that is paired with .lean source.",
+  "type": "object",
+  "required": ["id", "lean_file", "status", "source_ref", "dependencies", "contributors", "trajectory_hash"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": { "type": "string", "const": "1.0", "default": "1.0" },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_.-]*[a-z0-9]$",
+      "minLength": 3,
+      "maxLength": 240,
+      "description": "Stable, globally unique theorem identifier, e.g. polymath.number_theory.infinitude_of_primes."
+    },
+    "title": { "type": "string", "minLength": 1, "maxLength": 300 },
+    "domain": { "type": "string", "pattern": "^[a-z0-9_]+$" },
+    "lean_file": {
+      "type": "string",
+      "pattern": "^(?:theorems|\\.\\.)/[^/]+/[^/]+\\.lean$",
+      "description": "Path to the paired .lean file, relative to the repository root."
+    },
+    "status": { "type": "string", "enum": ["open_sorry", "verified"] },
+    "source_ref": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1000,
+      "description": "Human literature reference, textbook section, or arXiv identifier(s)."
+    },
+    "dependencies": {
+      "type": "array",
+      "minItems": 0,
+      "items": {
+        "type": "object",
+        "required": ["name", "layer"],
+        "additionalProperties": false,
+        "properties": {
+          "name": { "type": "string", "minLength": 1 },
+          "layer": { "type": "string", "enum": ["infrastructure", "project"] },
+          "module": { "type": "string" },
+          "kind": { "type": "string", "enum": ["theorem", "definition", "inductive", "axiom", "opaque", "unknown"] }
+        }
+      }
+    },
+    "contributors": {
+      "type": "array",
+      "minItems": 1,
+      "description": "Generated, score-descending contributor list. Order is authoritative output of the attribution engine.",
+      "items": {
+        "type": "object",
+        "required": ["name", "score"],
+        "additionalProperties": false,
+        "properties": {
+          "name": { "type": "string", "minLength": 1, "maxLength": 200 },
+          "handle": { "type": "string", "pattern": "^[A-Za-z0-9_.-]+$" },
+          "score": { "type": "number", "minimum": 0 },
+          "email": { "type": "string", "pattern": "^[^@\\s]+@[^@\\s]+$" },
+          "contributions": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["declaration", "weight"],
+              "additionalProperties": false,
+              "properties": {
+                "declaration": { "type": "string", "minLength": 1 },
+                "weight": { "type": "number", "minimum": 0 }
+              }
+            }
+          }
+        }
+      }
+    },
+    "joint_attribution": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Project-wide signature copied from rosettalean.toml project.joint_attribution."
+    },
+    "trajectory_hash": {
+      "oneOf": [
+        { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+        { "type": "string", "const": "" }
+      ],
+      "description": "sha256 digest of the trajectory JSONL that produced this proof. Empty only while status is open_sorry."
+    },
+    "dag_hash": {
+      "oneOf": [
+        { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+        { "type": "string", "const": "" }
+      ]
+    },
+    "formal_statement": { "type": "string", "minLength": 1 },
+    "created_at": { "type": "string", "format": "date-time" },
+    "updated_at": { "type": "string", "format": "date-time" }
+  }
+}

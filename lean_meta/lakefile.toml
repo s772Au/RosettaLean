@@ -1,0 +1,7 @@
+name = "RosettaLeanMeta"
+version = "0.1.0"
+defaultTargets = ["RosettaLeanMeta"]
+license = "Apache-2.0"
+
+[[lean_lib]]
+name = "RosettaLeanMeta"
