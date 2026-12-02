@@ -52,6 +52,10 @@ in a docstring is fine, an identifier `sorry_free` is fine, but a tactic `sorry`
 | `partial` | admits non-terminating definitions |
 | `implemented_by` | replaces the kernel-visible body with opaque code |
 | `@[extern ...]` | binds a declaration to a host-language implementation |
+| `unsafeCast` | bypasses type checking at the term level |
+
+All nine are hard errors. `unsafeCast` is rejected because it reintroduces the
+same escape hatch that `unsafe` blocks at declaration level.
 
 ### 2.2 Compile-time code execution
 
@@ -64,6 +68,7 @@ in a docstring is fine, an identifier `sorry_free` is fine, but a tactic `sorry`
 | `elab`, `elab_rules` | custom elaborator = arbitrary compile-time code |
 | `macro`, `macro_rules` | custom macro = arbitrary syntax transformation |
 | `syntax`, `declare_syntax_cat` | custom parser surface that feeds macros/elaborators |
+| `initialize` | runs side-effecting code when the module is loaded (hardening beyond the minimum list: initializers belong to tooling, not the corpus) |
 
 ### 2.3 Path policy
 

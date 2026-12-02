@@ -55,7 +55,7 @@ contribution scoring interact.
 
 ```bash
 python -m pip install -e ".[dev]"
-pytest                                  # 230 tests, no network, no Lean needed
+pytest                                  # 232 tests, no network, no Lean needed
 ```
 
 Local checks on a downstream repository:
@@ -185,7 +185,7 @@ documented residual risks.
 ## Development
 
 ```bash
-pytest -q                 # 230 tests; no network, no Docker, no Lean required
+pytest -q                 # 232 tests; no network, no Docker, no Lean required
 cd lean_meta && lake build  # verifies the Lean extractor (requires elan)
 docker build -t rosettalean/verifier:0.1.0 verifier/
 ```
