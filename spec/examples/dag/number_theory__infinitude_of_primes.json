@@ -7,7 +7,7 @@
     "source_file": "theorems/number_theory/infinitude_of_primes.lean",
     "statement": "∀ (n : Nat), ∃ p, n < p ∧ p.Prime"
   },
-  "generator": { "backend": "source-heuristic", "version": "0.1.0", "toolchain": "leanprover/lean4:v4.19.0" },
+  "generator": { "backend": "source-heuristic", "version": "0.1.0", "toolchain": "leanprover/lean4:v4.36.0" },
   "generated_at": "2026-02-01T00:00:00Z",
   "nodes": [
     {

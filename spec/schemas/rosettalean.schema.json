@@ -53,6 +53,12 @@
       "additionalProperties": false,
       "properties": {
         "theorems_root": { "type": "string", "minLength": 1, "pattern": "^[^/]+$", "description": "Directory holding paired .lean/.md modules, e.g. 'theorems'." },
+        "registration_files": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "default": ["theorems.lean", "OpenPolymath.lean"],
+          "description": "Root-level Lean entry-point files (module registration) that may be modified without being a paired module."
+        },
         "trajectory_root": { "type": "string", "minLength": 1, "default": "trajectories" },
         "dag_root": { "type": "string", "minLength": 1, "default": "dag" }
       }
@@ -74,6 +80,58 @@
         },
         "require_maintainer_for_protected_files": { "type": "boolean", "default": true },
         "maintainer_handles": { "type": "array", "items": { "type": "string" }, "default": [] }
+      }
+    },
+    "claims": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "ttl_hours": {
+          "type": "number",
+          "minimum": 0.25,
+          "maximum": 168,
+          "default": 2,
+          "description": "Lease duration for a /claim lock."
+        },
+        "max_active_claims_per_user": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100,
+          "default": 3,
+          "description": "Concurrency cap enforced by the claim referee."
+        }
+      }
+    },
+    "rsi": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Refactor / synthesis integrity gates (anti-mediocrity).",
+      "properties": {
+        "min_compression_gain": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "default": 0.15,
+          "description": "Minimum relative compression gain required when refactoring a verified module."
+        },
+        "require_cross_branch_bridge": {
+          "type": "boolean",
+          "default": true,
+          "description": "A verified target must connect at least two mathematical branch domains."
+        },
+        "max_human_anchor_distance": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 20,
+          "default": 2,
+          "description": "Maximum BFS distance from the target to another literature-anchored module."
+        },
+        "trivial_identity_policy": {
+          "type": "string",
+          "enum": ["fold", "reject"],
+          "default": "fold",
+          "description": "How to treat trivial wrapper declarations: fold them out of attribution or reject the PR."
+        }
       }
     },
     "attribution": {

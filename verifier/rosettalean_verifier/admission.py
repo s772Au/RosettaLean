@@ -25,11 +25,18 @@ from typing import Callable, Sequence
 from .diff import FilePatch, parse_diff, protected_file_violations
 from .gitutil import is_git_repo, rev_parse, show_blob
 from .manifest import Manifest, ManifestError
-from .pairs import check_pr, check_repository
+from .frontmatter import parse_frontmatter_text
+from .pairs import check_pr, check_repository, doc_path_for_lean, open_sorry_lean_paths
 from .preflight import check_files, check_patches
 from .rules import RuleSet, Violation
-from .sandbox import Compiler, SandboxUnavailable, detect_toolchain, select_compiler
-from .signature import compare_signatures
+from .sandbox import (
+    Compiler,
+    SandboxUnavailable,
+    axiom_targets_for_sources,
+    detect_toolchain,
+    select_compiler,
+)
+from .signature import compare_declarations, compare_signatures, parse_declarations
 from .schema import utc_now
 
 ViolationHook = Callable[[], list[Violation]]
@@ -116,6 +123,11 @@ class AdmissionContext:
     rule_set: RuleSet = field(default_factory=RuleSet)
     attribution_check: ViolationHook | None = None
     compiler: Compiler | None = None
+    # Optional kernel-level statement audit: receives (relative_path, source,
+    # declaration name) and returns the canonical elaborated type tree, or None
+    # when the Lean backend is unavailable. See lean_meta.driver.kernel_type_signature.
+    type_provider: Callable[[str, str, str], dict | None] | None = None
+    require_kernel_types: bool = False
 
     def head_loader(self, path: str) -> str | None:
         candidate = self.root / path
@@ -187,8 +199,26 @@ class AdmissionPipeline:
 
     def stage_preflight(self) -> StageResult:
         patches = self._patches()
+        open_sorry = (
+            open_sorry_lean_paths(patches, loader=self.ctx.head_loader, manifest=self.ctx.manifest)
+            if self.ctx.diff_text is not None
+            else set()
+        )
+        base_rules = self.ctx.rule_set
+
+        def rules_for(path: str) -> RuleSet:
+            if path in open_sorry:
+                merged = tuple(dict.fromkeys(base_rules.disabled_rule_ids + ("sorry",)))
+                return RuleSet(rules=base_rules.rules, disabled_rule_ids=merged)
+            return base_rules
+
         if self.ctx.diff_text is not None:
-            report = check_patches(patches, rule_set=self.ctx.rule_set, head_loader=self.ctx.head_loader)
+            report = check_patches(
+                patches,
+                rule_set=self.ctx.rule_set,
+                rule_set_for_path=rules_for,
+                head_loader=self.ctx.head_loader,
+            )
             summary = f"scanned {len(report.files_scanned)} changed Lean file(s)"
         else:
             targets = list(self.ctx.changed_files)
@@ -202,7 +232,19 @@ class AdmissionPipeline:
                 text = self.ctx.head_loader(rel)
                 if text is not None:
                     files.append((rel, text))
-            report = check_files(files, rule_set=self.ctx.rule_set)
+            open_sorry = set()
+            for rel in targets:
+                if not rel.endswith(".lean"):
+                    continue
+                try:
+                    doc = doc_path_for_lean(rel)
+                except ValueError:
+                    continue
+                text = self.ctx.head_loader(doc) or ""
+                parsed = parse_frontmatter_text(text)
+                if parsed.ok and parsed.mapping.get("status") == "open_sorry":
+                    open_sorry.add(rel)
+            report = check_files(files, rule_set=self.ctx.rule_set, rule_set_for_path=rules_for)
             summary = f"scanned {len(files)} Lean file(s)"
         if report.violations:
             summary = f"rejected {len(report.violations)} forbidden construct(s)"
@@ -254,10 +296,6 @@ class AdmissionPipeline:
                     file=new_path or old_path or "<unknown>",
                 )
             )
-        # Detect deletions of Lean modules entirely.
-        for patch in patches:
-            if patch.status == "deleted" and not (patch.new_path or ""):
-                continue
         summary = f"pinned {checked} changed Lean module(s)"
         if violations:
             summary = f"{len(violations)} statement pinning violation(s)"
@@ -330,29 +368,77 @@ class AdmissionPipeline:
                 ],
                 details={"targets": targets},
             )
+        sources: dict[str, str] = {}
+        for rel in targets:
+            text = self.ctx.head_loader(rel)
+            if text is not None:
+                sources[rel] = text
+        axiom_targets = axiom_targets_for_sources(sources)
+        kernel_types = self._kernel_type_violations(targets, sources)
+        violations: list[Violation] = list(kernel_types)
         try:
-            result = compiler.compile(self.ctx.root, targets)
+            result = compiler.compile(self.ctx.root, targets, axiom_targets=axiom_targets)
         except SandboxUnavailable as exc:
-            return StageResult("kernel_check", "skip", f"sandbox unavailable ({exc})", [], details={"targets": targets})
-        violations: list[Violation] = []
+            return StageResult(
+                "kernel_check",
+                "skip",
+                f"sandbox unavailable ({exc})",
+                violations,
+                details={"targets": targets, "axiom_targets": axiom_targets},
+            )
+        if result.sorry_warnings:
+            violations.append(
+                Violation(
+                    rule="kernel_sorry_warning",
+                    category="reliability",
+                    severity="error",
+                    message="compiler reported a 'sorry' declaration even though static preflight passed: "
+                    + result.sorry_warnings[0],
+                    remediation="Remove the sorry; a compiled theorem with a sorry is not verified.",
+                    file=targets[0],
+                    line=0,
+                    column=0,
+                    snippet=result.sorry_warnings[0][:200],
+                )
+            )
+        for entry in result.axiom_audit:
+            if entry.get("ok"):
+                continue
+            violations.append(
+                Violation(
+                    rule="axiom_audit_failed",
+                    category="reliability",
+                    severity="error",
+                    message=(
+                        f"{entry.get('declaration')} depends on forbidden kernel axiom(s): "
+                        f"{', '.join(entry.get('unexpected') or entry.get('axioms') or []) or entry.get('raw', '')}"
+                    ),
+                    remediation="Only propext, Classical.choice and Quot.sound may appear in a verified proof.",
+                    file=targets[0],
+                    line=0,
+                    column=0,
+                    snippet=str(entry.get("raw", ""))[:200],
+                )
+            )
         if not result.ok:
             first_line = ""
             if result.diagnostics:
                 first_line = result.diagnostics[0].message
-            violations.append(
-                Violation(
-                    rule="kernel_check_failed",
-                    category="conformance",
-                    severity="error",
-                    message=f"kernel check failed: {first_line or result.stderr[:400]}",
-                    remediation="Fix the Lean diagnostics reported in the stage details.",
-                    file=targets[0],
-                    line=0,
-                    column=0,
-                    snippet="",
+            if not any(v.rule in ("kernel_sorry_warning", "axiom_audit_failed") for v in violations):
+                violations.append(
+                    Violation(
+                        rule="kernel_check_failed",
+                        category="conformance",
+                        severity="error",
+                        message=f"kernel check failed: {first_line or result.stderr[:400]}",
+                        remediation="Fix the Lean diagnostics reported in the stage details.",
+                        file=targets[0],
+                        line=0,
+                        column=0,
+                        snippet="",
+                    )
                 )
-            )
-        summary = "kernel check passed" if result.ok else "kernel check failed"
+        summary = "kernel check passed" if result.ok and not violations else "kernel check failed"
         return _stage(
             "kernel_check",
             summary,
@@ -365,8 +451,86 @@ class AdmissionPipeline:
                 "timed_out": result.timed_out,
                 "diagnostics": [d.to_dict() for d in result.diagnostics[:40]],
                 "commands": result.commands,
+                "axiom_targets": axiom_targets,
+                "axiom_audit": result.axiom_audit,
+                "sorry_warnings": result.sorry_warnings,
+                "kernel_types": "checked" if kernel_types or self.ctx.type_provider else "unavailable",
             },
         )
+
+    def _kernel_type_violations(self, targets: Sequence[str], sources: dict[str, str]) -> list[Violation]:
+        """Compare elaborated constant types between base and head revisions.
+
+        Token-level statement pinning is necessary but not sufficient: shadowing
+        imports or notation could make the same token sequence elaborate to a
+        different type. When a Lean-backed type provider is available we compare
+        the canonical elaborated `ConstantInfo.type` trees instead.
+        """
+        provider = self.ctx.type_provider
+        if provider is None:
+            return []
+        if not self.ctx.base_rev:
+            return []
+        violations: list[Violation] = []
+        for rel in targets:
+            head_source = sources.get(rel)
+            if not head_source:
+                continue
+            base_source = self.ctx.base_loader(rel)
+            if not base_source:
+                continue
+            base_names = {decl.name for decl in parse_declarations(base_source)}
+            head_decls = {decl.name for decl in parse_declarations(head_source)}
+            for name in sorted(head_decls & base_names):
+                try:
+                    base_type = provider(rel, base_source, name)
+                    head_type = provider(rel, head_source, name)
+                except Exception as exc:  # noqa: BLE001 - provider failure must be a rejection
+                    violations.append(
+                        Violation(
+                            rule="kernel_type_audit_error",
+                            category="conformance",
+                            severity="error" if self.ctx.require_kernel_types else "warning",
+                            message=f"kernel type audit failed for {name}: {exc}",
+                            remediation="Ensure the Lean toolchain and RosettaLeanMeta package are available.",
+                            file=rel,
+                            line=0,
+                            column=0,
+                            snippet="",
+                        )
+                    )
+                    continue
+                if base_type is None or head_type is None:
+                    if self.ctx.require_kernel_types:
+                        violations.append(
+                            Violation(
+                                rule="kernel_type_unavailable",
+                                category="conformance",
+                                severity="error",
+                                message=f"kernel type audit could not elaborate {name} at both revisions",
+                                remediation="Install the pinned Lean toolchain so the kernel type audit can run.",
+                                file=rel,
+                                line=0,
+                                column=0,
+                                snippet="",
+                            )
+                        )
+                    continue
+                if not compare_declarations(base_type, head_type):
+                    violations.append(
+                        Violation(
+                            rule="kernel_type_mismatch",
+                            category="conformance",
+                            severity="error",
+                            message=f"elaborated type of {name} changed between base and head",
+                            remediation="Only proof bodies may change; restore the original statement.",
+                            file=rel,
+                            line=0,
+                            column=0,
+                            snippet="",
+                        )
+                    )
+        return violations
 
     def stage_pairs(self) -> StageResult:
         if self.ctx.diff_text is not None:

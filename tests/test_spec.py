@@ -100,12 +100,14 @@ def test_trajectory_records_match_schema(tmp_path) -> None:
 
 def test_frontmatter_roundtrip_keeps_types(tmp_path) -> None:
     mapping = {
+        "schema_version": 1,
         "id": "openpolymath.x.y",
         "lean_file": "theorems/x/y.lean",
         "status": "open_sorry",
         "source_ref": "arXiv:1234.5678",
         "dependencies": [{"name": "Nat.Prime", "layer": "infrastructure"}],
         "contributors": [{"name": "Ada", "score": 1.5}],
+        "joint_attribution": "The Collaboration",
         "trajectory_hash": "",
         "created_at": "2026-01-01T00:00:00Z",
     }
@@ -114,6 +116,7 @@ def test_frontmatter_roundtrip_keeps_types(tmp_path) -> None:
     assert parsed.ok
     assert parsed.mapping["created_at"] == "2026-01-01T00:00:00Z"
     assert parsed.mapping["dependencies"][0]["layer"] == "infrastructure"
+    assert parsed.mapping["schema_version"] == 1
     assert validate(dict(parsed.mapping), frontmatter_schema()) == []
 
 

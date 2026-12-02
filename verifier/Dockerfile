@@ -6,7 +6,7 @@
 # and copied into a writable tmpfs by the entrypoint.
 FROM ubuntu:24.04
 
-ARG LEAN_TOOLCHAIN=leanprover/lean4:v4.19.0
+ARG LEAN_TOOLCHAIN=leanprover/lean4:v4.36.0
 ENV DEBIAN_FRONTEND=noninteractive
 ENV ELAN_HOME=/opt/elan
 ENV PATH=/opt/elan/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin

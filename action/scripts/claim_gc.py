@@ -1,0 +1,309 @@
+"""Contract v1.0 mode `claim-gc`: garbage-collect stale referee-bot leases.
+
+Run on a schedule (or workflow_dispatch). Every open issue carrying the claimed
+label is inspected; the newest lease comment on its timeline decides ownership:
+
+* a well-formed `/claimed-by @login until <ISO8601>` comment is expired when the
+  `until` instant has passed, or when the comment itself is older than
+  `[claims].ttl_hours` (a lease may never outlive its TTL);
+* a malformed lease (a `/claimed-by` comment whose `until` cannot be parsed) is
+  expired from the comment timestamp once it is older than the TTL, so a broken
+  lease can never pin an issue forever.
+
+An expired issue gets the claimed label removed and a `/release` comment posted
+with the expired history and an explanation. The run is idempotent: labels are
+only removed when they are present, and the counts of checked/expired issues are
+written to `claim-gc.json` for the summary step.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import sys
+import traceback
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+from rosettalean_worker.config import GitHubConfig
+from rosettalean_worker.github import GitHubClient, GitHubError, Issue, IssueComment
+
+from common import load_manifest, summary, write_json
+
+LEASE_RE = re.compile(
+    r"^/claimed-by @([A-Za-z0-9_.-]+) until ([0-9T:\-+Z.]+)\s*$",
+    re.MULTILINE,
+)
+MALFORMED_LEASE_RE = re.compile(
+    r"^/claimed-by(?:\s+@([A-Za-z0-9_.-]+))?(?:\s+until\s+.*)?$",
+    re.MULTILINE,
+)
+BOT_MARKER = "<!-- rosettalean referee bot: claim-gc -->"
+
+
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def iso(moment: datetime) -> str:
+    return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_iso(value: str) -> datetime | None:
+    text = (value or "").strip().replace("Z", "+00:00")
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+class Lease:
+    """The newest leaf of the lease timeline for one issue."""
+
+    def __init__(
+        self,
+        *,
+        comment_id: int,
+        login: str,
+        until: datetime | None,
+        created_at: datetime | None,
+        malformed: bool,
+    ) -> None:
+        self.comment_id = comment_id
+        self.login = login
+        self.until = until
+        self.created_at = created_at
+        self.malformed = malformed
+
+
+def _created_at(comment: IssueComment) -> datetime | None:
+    return parse_iso(comment.created_at or "")
+
+
+def latest_lease(comments: list[IssueComment]) -> Lease | None:
+    """Newest lease comment by comment id, well-formed or malformed."""
+    latest: Lease | None = None
+    for comment in comments:
+        body = comment.body or ""
+        match = LEASE_RE.search(body)
+        if match is not None:
+            until = parse_iso(match.group(2))
+            if until is not None:
+                candidate = Lease(
+                    comment_id=comment.id,
+                    login=match.group(1),
+                    until=until,
+                    created_at=_created_at(comment),
+                    malformed=False,
+                )
+                if latest is None or comment.id > latest.comment_id:
+                    latest = candidate
+                continue
+        malformed_match = MALFORMED_LEASE_RE.search(body)
+        if malformed_match is not None:
+            candidate = Lease(
+                comment_id=comment.id,
+                login=malformed_match.group(1) or "unknown",
+                until=None,
+                created_at=_created_at(comment),
+                malformed=True,
+            )
+            if latest is None or comment.id > latest.comment_id:
+                latest = candidate
+    return latest
+
+
+def expiry(lease: Lease, ttl_hours: float, now: datetime) -> tuple[bool, str]:
+    """Return (should_expire, human readable reason) for the newest lease."""
+    ttl = timedelta(hours=float(ttl_hours))
+    reasons: list[str] = []
+    if lease.until is not None and lease.until <= now:
+        reasons.append(f"lease expired at {iso(lease.until)}")
+    if lease.created_at is not None and lease.created_at + ttl <= now:
+        reasons.append(
+            f"lease comment is older than the {ttl_hours}h TTL "
+            f"(posted {iso(lease.created_at)})"
+        )
+    if reasons:
+        if lease.malformed:
+            reasons.append("the lease comment was malformed (no parsable until)")
+        return True, "; ".join(reasons)
+    if lease.malformed:
+        # Malformed lease that is not old enough to expire yet: keep, but the
+        # report warns so an operator can repair the timeline.
+        return False, "malformed lease is still younger than the TTL; kept"
+    return False, f"lease valid until {iso(lease.until)}" if lease.until else "lease kept"
+
+
+def _expire_issue(
+    report: dict[str, Any],
+    client: GitHubClient,
+    owner: str,
+    name: str,
+    issue: Issue,
+    lease: Lease,
+    reason: str,
+    claim_label: str,
+) -> None:
+    try:
+        client.remove_label(owner, name, issue.number, claim_label)
+    except GitHubError as exc:
+        report["errors"].append(f"cannot remove the {claim_label!r} label from #{issue.number}: {exc}")
+        return
+    released_at = utc_now() - timedelta(seconds=60)
+    body = (
+        "/release referee-bot\n\n"
+        f"/claimed-by @{lease.login} until {iso(released_at)}\n\n"
+        f"Lease expired: {reason}. The {claim_label!r} label was removed, "
+        "so the task is free to be claimed again with /claim.\n\n"
+        f"{BOT_MARKER}"
+    )
+    try:
+        client.create_comment(owner, name, issue.number, body)
+    except GitHubError as exc:
+        report["errors"].append(f"cannot post the expiry comment on #{issue.number}: {exc}")
+        return
+    report["expired"] += 1
+    report["details"].append(
+        {
+            "issue": issue.number,
+            "login": lease.login,
+            "until": iso(lease.until) if lease.until else None,
+            "created_at": iso(lease.created_at) if lease.created_at else None,
+            "malformed": lease.malformed,
+            "reason": reason,
+            "action": "label_removed",
+        }
+    )
+    print(f"expired lease on #{issue.number} (holder @{lease.login}): {reason}")
+
+
+def _finish(report: dict[str, Any]) -> int:
+    path = write_json("claim-gc.json", report)
+    lines = [
+        "### RosettaLean claim garbage collection",
+        "",
+        f"* claimed issues checked: {report['checked']}",
+        f"* expired and released: {report['expired']}",
+        f"* still active: {report['kept']}",
+        f"* TTL: {report['ttl_hours']}h",
+    ]
+    for detail in report["details"]:
+        if detail.get("action") == "label_removed":
+            lines.append(f"* #{detail['issue']}: released @{detail['login']} ({detail['reason']})")
+        else:
+            lines.append(f"* #{detail['issue']}: kept lease for @{detail['login']} ({detail['reason']})")
+    for warning in report["warnings"]:
+        lines.append(f"* warning: {warning}")
+    for message in report["errors"]:
+        lines.append(f"* error: {message}")
+    lines.append("")
+    lines.append(f"* report: {path}")
+    summary("\n".join(lines))
+    for message in report["errors"]:
+        print(f"::error::{message}")
+    print(
+        f"claim-gc checked {report['checked']} issue(s), expired {report['expired']},"
+        f" kept {report['kept']}"
+    )
+    return 0 if not report["errors"] else 1
+
+
+def main() -> int:
+    report: dict[str, Any] = {
+        "stage": "claim_gc",
+        "mode": "claim-gc",
+        "ok": False,
+        "checked": 0,
+        "expired": 0,
+        "kept": 0,
+        "ttl_hours": None,
+        "label": "",
+        "details": [],
+        "warnings": [],
+        "errors": [],
+    }
+    try:
+        token = (os.environ.get("GITHUB_TOKEN") or "").strip()
+        repository = (os.environ.get("GITHUB_REPOSITORY") or "").strip()
+        problems: list[str] = []
+        if not token:
+            problems.append("GITHUB_TOKEN is required for claim-gc")
+        if not repository or "/" not in repository:
+            problems.append("GITHUB_REPOSITORY must be '<owner>/<repo>'")
+        if problems:
+            report["errors"].extend(problems)
+            return _finish(report)
+        try:
+            manifest = load_manifest()
+        except SystemExit as exc:
+            report["errors"].append(f"cannot load rosettalean.toml: {exc}")
+            return _finish(report)
+
+        claim_label = manifest.claim_label
+        ttl_hours = float(manifest.claim_timeout_hours)
+        report["label"] = claim_label
+        report["ttl_hours"] = ttl_hours
+        owner, _, name = repository.partition("/")
+        api = (os.environ.get("GITHUB_API_URL") or "https://api.github.com").strip() or "https://api.github.com"
+        client = GitHubClient(GitHubConfig(token=token, api=api), retries=2, backoff_seconds=0.5)
+
+        try:
+            issues = client.list_open_issues(owner, name, labels=[claim_label], limit=200)
+        except GitHubError as exc:
+            report["errors"].append(f"cannot list open claimed issues: {exc}")
+            return _finish(report)
+
+        report["checked"] = len(issues)
+        now = utc_now()
+        for issue in issues:
+            try:
+                comments = client.list_comments(owner, name, issue.number)
+            except GitHubError as exc:
+                report["errors"].append(f"cannot read comments of #{issue.number}: {exc}")
+                continue
+            lease = latest_lease(comments)
+            if lease is None:
+                report["warnings"].append(
+                    f"#{issue.number} has the {claim_label!r} label but no /claimed-by comment;"
+                    " left untouched for manual review"
+                )
+                report["kept"] += 1
+                continue
+            should_expire, reason = expiry(lease, ttl_hours, now)
+            if should_expire:
+                _expire_issue(report, client, owner, name, issue, lease, reason, claim_label)
+            else:
+                report["kept"] += 1
+                report["details"].append(
+                    {
+                        "issue": issue.number,
+                        "login": lease.login,
+                        "until": iso(lease.until) if lease.until else None,
+                        "created_at": iso(lease.created_at) if lease.created_at else None,
+                        "malformed": lease.malformed,
+                        "reason": reason,
+                        "action": "kept",
+                    }
+                )
+        report["ok"] = not report["errors"]
+        return _finish(report)
+    except SystemExit:
+        raise
+    except Exception:  # noqa: BLE001 - any crash is a failed GC run
+        traceback.print_exc()
+        report["errors"].append("claim_gc.py crashed; failing closed")
+        try:
+            return _finish(report)
+        except Exception:  # noqa: BLE001
+            print("::error::claim_gc.py crashed and could not write its report")
+            return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

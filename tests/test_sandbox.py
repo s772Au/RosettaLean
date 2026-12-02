@@ -93,7 +93,7 @@ def test_sandbox_config_from_manifest() -> None:
         {
             "schema_version": "1.0",
             "project": {"name": "p", "joint_attribution": "J"},
-            "lean": {"toolchain": "leanprover/lean4:v4.19.0", "mathlib_revision": "rev"},
+            "lean": {"toolchain": "leanprover/lean4:v4.36.0", "mathlib_revision": "rev"},
             "paths": {"theorems_root": "theorems"},
             "collaboration": {"claim_timeout_hours": 2},
             "verifier": {"compile_timeout_seconds": 60, "memory_limit": "1g", "cpu_limit": 0.5,
@@ -115,7 +115,12 @@ class FakeCompiler:
     def available(self) -> bool:
         return True
 
-    def compile(self, repo_root, files, *, timeout=None):
+    def compile(self, repo_root, files, *, timeout=None, axiom_targets=None):
+        audit = [
+            {"file": path, "declaration": declaration, "axioms": [], "ok": True, "raw": "does not depend on any axioms"}
+            for path, declarations in (axiom_targets or {}).items()
+            for declaration in declarations
+        ]
         return CompileResult(
             ok=True,
             exit_code=0,
@@ -125,6 +130,7 @@ class FakeCompiler:
             diagnostics=[],
             backend="fake",
             network_enforced=True,
+            axiom_audit=audit,
         )
 
 

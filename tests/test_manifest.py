@@ -29,8 +29,8 @@ name = "mini"
 joint_attribution = "Mini Collaboration"
 
 [lean]
-toolchain = "leanprover/lean4:v4.19.0"
-mathlib_revision = "v4.19.0"
+toolchain = "leanprover/lean4:v4.36.0"
+mathlib_revision = "v4.36.0"
 
 [paths]
 theorems_root = "theorems"
@@ -91,7 +91,7 @@ joint_attribution = "Mini"
 
 
 def test_invalid_toolchain_pattern_is_rejected(tmp_path) -> None:
-    text = manifest_text().replace("leanprover/lean4:v4.19.0", "whatever")
+    text = manifest_text().replace("leanprover/lean4:v4.36.0", "whatever")
     path = tmp_path / "rosettalean.toml"
     path.write_text(text, encoding="utf-8")
     with pytest.raises(ManifestError):
@@ -119,7 +119,7 @@ def test_maintainer_lookup() -> None:
         {
             "schema_version": "1.0",
             "project": {"name": "p", "joint_attribution": "J"},
-            "lean": {"toolchain": "leanprover/lean4:v4.19.0", "mathlib_revision": "rev"},
+            "lean": {"toolchain": "leanprover/lean4:v4.36.0", "mathlib_revision": "rev"},
             "paths": {"theorems_root": "theorems"},
             "collaboration": {
                 "claim_timeout_hours": 2,
@@ -138,7 +138,7 @@ def test_manifest_rejects_root_theorems_root() -> None:
             {
                 "schema_version": "1.0",
                 "project": {"name": "p", "joint_attribution": "J"},
-                "lean": {"toolchain": "leanprover/lean4:v4.19.0", "mathlib_revision": "rev"},
+                "lean": {"toolchain": "leanprover/lean4:v4.36.0", "mathlib_revision": "rev"},
                 "paths": {"theorems_root": "."},
                 "collaboration": {"claim_timeout_hours": 2},
             }

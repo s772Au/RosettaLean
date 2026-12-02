@@ -13,6 +13,7 @@ from rosettalean_worker.claims import (
     ClaimGranted,
     ClaimLost,
     LEASE_RE,
+    _comment_time,
 )
 from rosettalean_worker.config import (
     ConfigError,
@@ -229,9 +230,10 @@ def test_deterministic_claim_parsing_without_bot() -> None:
         IssueComment(id=1, body="/claim abc123", author="alice", created_at="2026-01-01T00:00:05Z"),
         IssueComment(id=2, body="/claim def456", author="bob", created_at="2026-01-01T00:00:01Z"),
     ]
-    active = ClaimCoordinator._active_claims(comments)
+    now = datetime(2026, 1, 1, 0, 0, 10, tzinfo=timezone.utc)
+    active = ClaimCoordinator._active_claims(comments, now=now)
     assert len(active) == 2
-    earliest = min(active, key=lambda comment: comment.created_at)
+    earliest = min(active, key=lambda comment: (_comment_time(comment), comment.id))
     assert earliest.author == "bob"
 
 
@@ -241,7 +243,8 @@ def test_deterministic_claim_respects_release() -> None:
         IssueComment(id=2, body="/release abc", author="alice", created_at="2026-01-01T00:00:02Z"),
         IssueComment(id=3, body="/claim def", author="bob", created_at="2026-01-01T00:00:03Z"),
     ]
-    active = ClaimCoordinator._active_claims(comments)
+    now = datetime(2026, 1, 1, 0, 0, 10, tzinfo=timezone.utc)
+    active = ClaimCoordinator._active_claims(comments, now=now)
     assert [comment.author for comment in active] == ["bob"]
 
 
@@ -272,3 +275,82 @@ def test_claim_timeout_when_comment_never_appears() -> None:
     from rosettalean_worker.claims import ClaimTimeout
 
     assert isinstance(coordinator.claim(1), ClaimTimeout)
+
+
+def test_expired_claim_does_not_deadlock_the_issue() -> None:
+    # A worker died 72 hours ago: its /claim is older than the lease TTL and must
+    # no longer block new claims.
+    stale = IssueComment(id=1, body="/claim dead", author="ghost", created_at="2026-01-01T00:00:00Z")
+    now = datetime(2026, 1, 4, 0, 0, 10, tzinfo=timezone.utc)
+    assert ClaimCoordinator._active_claims([stale], now=now) == []
+
+
+def test_release_in_the_same_second_revokes_an_earlier_claim() -> None:
+    comments = [
+        IssueComment(id=1, body="/claim abc", author="alice", created_at="2026-01-01T00:00:00Z"),
+        IssueComment(id=2, body="/release abc", author="alice", created_at="2026-01-01T00:00:00Z"),
+    ]
+    now = datetime(2026, 1, 1, 0, 0, 10, tzinfo=timezone.utc)
+    assert ClaimCoordinator._active_claims(comments, now=now) == []
+
+
+def test_a_later_claim_wins_a_same_second_release_race() -> None:
+    comments = [
+        IssueComment(id=1, body="/claim abc", author="alice", created_at="2026-01-01T00:00:00Z"),
+        IssueComment(id=2, body="/release abc", author="alice", created_at="2026-01-01T00:00:00Z"),
+        IssueComment(id=3, body="/claim def", author="bob", created_at="2026-01-01T00:00:00Z"),
+    ]
+    now = datetime(2026, 1, 1, 0, 0, 10, tzinfo=timezone.utc)
+    active = ClaimCoordinator._active_claims(comments, now=now)
+    assert [comment.author for comment in active] == ["bob"]
+
+
+def test_renew_does_not_post_a_second_claim(mock_server) -> None:
+    client = client_for(mock_server)
+    coordinator = ClaimCoordinator(
+        client,
+        owner="OpenPolymath",
+        repo="openpolymath",
+        login="alice",
+        worker_id="worker-alice",
+        poll_interval_seconds=0.0,
+        poll_timeout_seconds=5.0,
+        sleep=lambda _: None,
+    )
+    assert isinstance(coordinator.claim(1), ClaimGranted)
+    renew = coordinator.renew(1)
+    assert isinstance(renew, ClaimGranted)
+    bodies = [comment["body"] for comment in mock_server.comments(1)]
+    claim_count = sum(1 for body in bodies if body.startswith("/claim "))
+    assert claim_count == 1
+    assert any(body.startswith("/renew ") for body in bodies)
+
+
+def test_renewal_survives_a_competing_claim(mock_server) -> None:
+    client = client_for(mock_server)
+    mock_server.register_token("bob-token", "bob")
+    bob_client = GitHubClient(GitHubConfig(token="bob-token", api=mock_server.base_url, login="bob"))
+    alice = ClaimCoordinator(client, owner="OpenPolymath", repo="openpolymath", login="alice",
+                             worker_id="w1", poll_interval_seconds=0.0, poll_timeout_seconds=5.0,
+                             sleep=lambda _: None)
+    assert isinstance(alice.claim(1), ClaimGranted)
+    bob = ClaimCoordinator(bob_client, owner="OpenPolymath", repo="openpolymath", login="bob",
+                           worker_id="w2", poll_interval_seconds=0.0, poll_timeout_seconds=5.0,
+                           sleep=lambda _: None)
+    assert isinstance(bob.claim(1), ClaimLost)
+    assert isinstance(alice.renew(1), ClaimGranted)
+
+
+def test_loopback_transport_bypasses_system_http_proxy(mock_server, monkeypatch) -> None:
+    from rosettalean_worker.github import urllib_transport
+
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+    result = urllib_transport(
+        "GET",
+        mock_server.base_url + "/user",
+        {"Authorization": "Bearer test-token", "Accept": "application/vnd.github+json"},
+        None,
+        5.0,
+    )
+    assert result.status == 200

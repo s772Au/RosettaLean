@@ -12,24 +12,52 @@ import os
 import sys
 
 from rosettalean_verifier.diff import parse_diff, protected_file_violations
-from rosettalean_verifier.pairs import check_pr, check_repository
+from rosettalean_verifier.pairs import check_pr, check_repository, open_sorry_lean_paths
 from rosettalean_verifier.preflight import check_files, check_patches
+from rosettalean_verifier.rules import RuleSet, Violation
 from rosettalean_verifier.signature import compare_signatures
 
 from common import (  # noqa: E402  (scripts directory is on sys.path)
     ROOT,
     annotation,
+    base_loader,
     changed_files,
     emit,
     head_loader,
-    base_loader,
     is_pr,
     load_manifest,
     pr_author,
     read_diff,
+    run_git,
     summary,
     write_json,
 )
+
+
+def _index_symlink_violations(paths: list[str]) -> list[Violation]:
+    """Reject symbolic links recorded in the git index (mode 120000)."""
+    if not paths:
+        return []
+    process = run_git(["ls-files", "-s", "--", *paths])
+    violations: list[Violation] = []
+    for line in process.stdout.splitlines():
+        meta, _, path = line.partition("\t")
+        fields = meta.split()
+        if len(fields) >= 1 and fields[0] == "120000" and path:
+            violations.append(
+                Violation(
+                    rule="symlink_path",
+                    category="path_policy",
+                    severity="error",
+                    message=f"symbolic link in the git index: {path!r}",
+                    remediation="RosettaLean never admits symbolic links; replace it with a regular file.",
+                    file=path,
+                    line=0,
+                    column=0,
+                    snippet="mode 120000",
+                )
+            )
+    return violations
 
 STAGES: list[dict] = []
 
@@ -51,10 +79,16 @@ def main() -> int:
     author = pr_author()
     author_is_maintainer = manifest.is_maintainer(author) if author else False
 
-    if is_pr_event and diff_text:
+    if is_pr_event:
         patches = parse_diff(diff_text)
+        open_sorry = open_sorry_lean_paths(patches, loader=head_loader, manifest=manifest)
 
-        preflight = check_patches(patches, head_loader=head_loader)
+        def rules_for(path: str) -> RuleSet:
+            if path in open_sorry:
+                return RuleSet(disabled_rule_ids=("sorry",))
+            return RuleSet()
+
+        preflight = check_patches(patches, rule_set_for_path=rules_for, head_loader=head_loader)
         _stage("preflight", preflight.violations)
 
         path_violations = protected_file_violations(
@@ -62,6 +96,10 @@ def main() -> int:
             manifest.protected_files,
             author_is_maintainer=author_is_maintainer,
         )
+        touched = sorted(
+            {path for patch in patches for path in patch.touched_paths} | set(changed_files())
+        )
+        path_violations.extend(_index_symlink_violations(touched))
         _stage("path_policy", path_violations)
 
         pinning_violations = []
@@ -104,7 +142,18 @@ def main() -> int:
                 text = head_loader(path)
                 if text is not None:
                     lean_files.append((path, text))
-        preflight = check_files(lean_files)
+        def repo_rules(path: str) -> RuleSet:
+            doc = path[: -len(".lean")] + ".md"
+            text = head_loader(doc)
+            if text:
+                from rosettalean_verifier.frontmatter import parse_frontmatter_text
+
+                parsed = parse_frontmatter_text(text)
+                if parsed.ok and parsed.mapping.get("status") == "open_sorry":
+                    return RuleSet(disabled_rule_ids=("sorry",))
+            return RuleSet()
+
+        preflight = check_files(lean_files, rule_set_for_path=repo_rules)
         _stage("preflight", preflight.violations)
         pairs = check_repository(ROOT, manifest)
         _stage("pair_conformance", pairs.violations)

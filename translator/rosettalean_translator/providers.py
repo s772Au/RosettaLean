@@ -18,9 +18,20 @@ from __future__ import annotations
 import json
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable
+
+LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1", "[::1]", "0.0.0.0"}
+
+
+def is_loopback_url(url: str) -> bool:
+    try:
+        host = urllib.parse.urlsplit(url).hostname
+    except ValueError:
+        return False
+    return (host or "").casefold() in LOOPBACK_HOSTS
 
 
 class ProviderError(RuntimeError):
@@ -39,8 +50,14 @@ Transport = Callable[[str, dict[str, str], bytes, float], HttpResult]
 
 def urllib_transport(url: str, headers: dict[str, str], body: bytes, timeout: float) -> HttpResult:
     request = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    # P2: never send localhost requests through a system-defined proxy; a proxy
+    # would answer HTTP 502 for the local Ollama/mock server.
+    if is_loopback_url(url):
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    else:
+        opener = urllib.request.build_opener()
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with opener.open(request, timeout=timeout) as response:
             text = response.read().decode("utf-8", "replace")
             return HttpResult(
                 status=int(getattr(response, "status", 200)),

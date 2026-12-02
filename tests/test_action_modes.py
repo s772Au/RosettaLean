@@ -1,0 +1,990 @@
+"""Contract v1.0 mode tests: claim referee, claim GC, attribution sync and summary.
+
+Every mode runs as a real subprocess against one in-process threaded HTTPS mock
+implementing the minimal GitHub REST surface the scripts use: repository read,
+issue read/list, comment list/create, label add/remove, with bearer-token
+authentication. No network, no Lean, no Docker.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import threading
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, unquote, urlparse
+
+import pytest
+import yaml
+
+from helpers import LEAN_MODULE_PROVED, commit_all, init_git_repo, manifest_text, unified_diff, write_repo
+from rosettalean_verifier.frontmatter import parse_frontmatter_text
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = ROOT / "action" / "scripts"
+JOINT = "The OpenPolymath Collaboration"
+LEAN_PATH = "theorems/number_theory/primes.lean"
+DOC_PATH = "theorems/number_theory/primes.md"
+SCRIPT_TIMEOUT = 180
+
+
+# --------------------------------------------------------------------------- #
+# GitHub REST mock (in-test, threaded standard-library HTTPServer)
+# --------------------------------------------------------------------------- #
+def _iso(offset_seconds: float = 0.0) -> str:
+    stamp = datetime.now(timezone.utc) + timedelta(seconds=offset_seconds)
+    return stamp.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class MockGitHubState:
+    def __init__(self, *, owner: str, repo: str, token: str, login: str = "referee-bot") -> None:
+        self.owner = owner
+        self.repo = repo
+        self.token = token
+        self.login = login
+        self.issues = {}
+        self.comments = {}
+        self.next_comment_id = 1
+        self.requests = []
+        self.auth_failures = 0
+
+    def add_issue(self, number, *, labels=(), state="open", title="Task", body="", author="openpolymath-bot"):
+        self.issues[number] = {
+            "number": number,
+            "title": title,
+            "body": body,
+            "state": state,
+            "labels": [{"name": label} for label in labels],
+            "user": {"login": author},
+            "created_at": _iso(-3600),
+            "html_url": "https://example.test/" + self.owner + "/" + self.repo + "/issues/" + str(number),
+        }
+        self.comments.setdefault(number, [])
+
+    def add_comment(self, number, body, *, author="alice", created_at=None):
+        comment = {
+            "id": self.next_comment_id,
+            "body": body,
+            "user": {"login": author},
+            "created_at": created_at or _iso(),
+            "html_url": "https://example.test/comments/" + str(self.next_comment_id),
+        }
+        self.next_comment_id += 1
+        self.comments.setdefault(number, []).append(comment)
+        return comment
+
+    def labels_of(self, number):
+        return {label["name"] for label in self.issues[number]["labels"]}
+
+    def set_label(self, number, label, present):
+        issue = self.issues[number]
+        current = {entry["name"] for entry in issue["labels"]}
+        if present and label not in current:
+            issue["labels"].append({"name": label})
+        elif not present:
+            issue["labels"] = [entry for entry in issue["labels"] if entry["name"] != label]
+
+
+class _MockHandler(BaseHTTPRequestHandler):
+    state: MockGitHubState
+
+    def log_message(self, format, *args):  # noqa: A002 - silence the access log
+        return
+
+    def _json(self, status, payload):
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _read_body(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        if not length:
+            return {}
+        try:
+            parsed = json.loads(self.rfile.read(length).decode("utf-8"))
+        except json.JSONDecodeError:
+            return {}
+        return parsed if isinstance(parsed, dict) else {}
+
+    def _authorized(self):
+        header = self.headers.get("Authorization", "")
+        token = header[len("Bearer "):] if header.startswith("Bearer ") else ""
+        if token != self.state.token:
+            self.state.auth_failures += 1
+            self._json(401, {"message": "Bad credentials"})
+            return False
+        return True
+
+    def do_GET(self):
+        self._route("GET")
+
+    def do_POST(self):
+        self._route("POST")
+
+    def do_DELETE(self):
+        self._route("DELETE")
+
+    def do_PATCH(self):
+        self._route("PATCH")
+
+    def _route(self, method):
+        parsed = urlparse(self.path)
+        path = unquote(parsed.path)
+        query = {key: value[0] for key, value in parse_qs(parsed.query).items()}
+        self.state.requests.append((method, path))
+        if not self._authorized():
+            return
+        parts = [part for part in path.split("/") if part]
+        if len(parts) < 3 or parts[0] != "repos":
+            self._json(404, {"message": "not found"})
+            return
+        owner, repo = parts[1], parts[2]
+        if owner != self.state.owner or repo != self.state.repo:
+            self._json(404, {"message": "unknown repository"})
+            return
+        rest = parts[3:]
+        if not rest:
+            if method == "GET":
+                self._json(200, {"full_name": owner + "/" + repo, "default_branch": "main"})
+            else:
+                self._json(405, {"message": "method not allowed"})
+            return
+        if rest[0] != "issues":
+            self._json(404, {"message": "not found"})
+            return
+        self._issues(method, rest[1:], query)
+
+    def _issues(self, method, rest, query):
+        if not rest:
+            if method != "GET":
+                self._json(405, {"message": "method not allowed"})
+                return
+            state_filter = query.get("state", "open")
+            requested = [label for label in (query.get("labels") or "").split(",") if label]
+            items = []
+            for issue in self.state.issues.values():
+                if state_filter != "all" and issue["state"] != state_filter:
+                    continue
+                labels = {entry["name"] for entry in issue["labels"]}
+                if requested and not all(label in labels for label in requested):
+                    continue
+                items.append(issue)
+            items.sort(key=lambda item: item["number"])
+            self._json(200, items)
+            return
+        number = int(rest[0])
+        issue = self.state.issues.get(number)
+        if issue is None:
+            self._json(404, {"message": "Not Found"})
+            return
+        if len(rest) == 1:
+            if method == "GET":
+                self._json(200, issue)
+            else:
+                self._json(405, {"message": "method not allowed"})
+            return
+        action = rest[1]
+        if action == "comments":
+            if method == "GET":
+                self._json(200, self.state.comments.get(number, []))
+                return
+            if method == "POST":
+                payload = self._read_body()
+                created = self.state.add_comment(number, str(payload.get("body", "")), author=self.state.login)
+                self._json(201, created)
+                return
+            self._json(405, {"message": "method not allowed"})
+            return
+        if action == "labels":
+            if method == "POST":
+                payload = self._read_body()
+                for label in payload.get("labels", []) or []:
+                    self.state.set_label(number, str(label), True)
+                self._json(200, issue["labels"])
+                return
+            if method == "DELETE" and len(rest) >= 3:
+                self.state.set_label(number, rest[2], False)
+                self._json(200, issue["labels"])
+                return
+            self._json(405, {"message": "method not allowed"})
+            return
+        self._json(404, {"message": "not found"})
+
+
+class MockGitHub:
+    def __init__(self, owner="OpenPolymath", repo="openpolymath", *, token="test-token", login="referee-bot"):
+        self.state = MockGitHubState(owner=owner, repo=repo, token=token, login=login)
+        handler = type("_BoundMockHandler", (_MockHandler,), {"state": self.state})
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        self._server.daemon_threads = True
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+
+    @property
+    def api_url(self):
+        return "http://127.0.0.1:" + str(self._server.server_address[1])
+
+    def start(self):
+        self._thread.start()
+        return self
+
+    def stop(self):
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=5)
+
+    def __enter__(self):
+        return self.start()
+
+    def __exit__(self, exc_type, exc, tb):
+        self.stop()
+
+    def add_issue(self, number, **kwargs):
+        return self.state.add_issue(number, **kwargs)
+
+    def add_comment(self, number, body, **kwargs):
+        return self.state.add_comment(number, body, **kwargs)
+
+    def labels(self, number):
+        return self.state.labels_of(number)
+
+    def comments(self, number):
+        return list(self.state.comments.get(number, []))
+
+
+# --------------------------------------------------------------------------- #
+# Subprocess helpers
+# --------------------------------------------------------------------------- #
+def _env(repo: Path, report_dir: Path, **extra):
+    env = dict(os.environ)
+    env["GITHUB_WORKSPACE"] = str(repo)
+    env["REPORT_DIR"] = str(report_dir)
+    env["CONFIG"] = "rosettalean.toml"
+    env["PYTHONPATH"] = os.pathsep.join(
+        str(ROOT / name) for name in ("verifier", "translator", "worker", "lean_meta")
+    )
+    for key in (
+        "GITHUB_TOKEN",
+        "GITHUB_REPOSITORY",
+        "GITHUB_API_URL",
+        "ISSUE_NUMBER",
+        "COMMENT_BODY",
+        "COMMENT_AUTHOR",
+        "MODE",
+        "SANDBOX",
+        "ALLOW_LOCAL",
+        "ALLOW_LOCAL_SANDBOX",
+        "BASE_SHA",
+        "HEAD_SHA",
+        "IS_PR",
+        "PR_AUTHOR",
+        "EXTRACTOR_BACKEND",
+        "WORKFLOW",
+        "GITHUB_OUTPUT",
+        "GITHUB_STEP_SUMMARY",
+    ):
+        env.pop(key, None)
+    env.update({key: str(value) for key, value in extra.items()})
+    return env
+
+
+def _run(script, env, *, cwd):
+    return subprocess.run(
+        [sys.executable, str(SCRIPTS / script)],
+        cwd=str(cwd),
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=SCRIPT_TIMEOUT,
+    )
+
+
+def _read_json(path: Path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _read_outputs(path: Path):
+    values = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if "=" in line:
+            key, _, value = line.partition("=")
+            values[key] = value
+    return values
+
+
+@pytest.fixture()
+def simple_repo(tmp_path):
+    root = write_repo(
+        tmp_path / "repo",
+        {"lakefile.toml": 'name = "openpolymath"\n'},
+        manifest=manifest_text(),
+    )
+    report_dir = tmp_path / "reports"
+    report_dir.mkdir()
+    return root, report_dir
+
+
+def _seed_lease(gh, number, login, offset_seconds, *, created_at=None, labels=("status:open", "claimed")):
+    gh.add_issue(number, labels=list(labels))
+    return gh.add_comment(
+        number,
+        "/claimed-by @" + login + " until " + _iso(offset_seconds),
+        author="referee-bot",
+        created_at=created_at,
+    )
+
+
+# --------------------------------------------------------------------------- #
+# claim mode
+# --------------------------------------------------------------------------- #
+def test_claim_grants_lease_and_is_idempotent(simple_repo):
+    repo, report_dir = simple_repo
+    with MockGitHub() as gh:
+        gh.add_issue(7, labels=["status:open"])
+        env = _env(
+            repo,
+            report_dir,
+            GITHUB_TOKEN="test-token",
+            GITHUB_REPOSITORY="OpenPolymath/openpolymath",
+            GITHUB_API_URL=gh.api_url,
+            ISSUE_NUMBER="7",
+            COMMENT_BODY="/claim worker-abc123",
+            COMMENT_AUTHOR="alice",
+        )
+        proc = _run("claim.py", env, cwd=repo)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert "claimed" in gh.labels(7)
+        comments = gh.comments(7)
+        assert len(comments) == 1
+        first_line = comments[0]["body"].strip().splitlines()[0]
+        parts = first_line.split()
+        assert parts[0] == "/claimed-by"
+        assert parts[1] == "@alice"
+        assert parts[2] == "until"
+        until = datetime.fromisoformat(parts[3].replace("Z", "+00:00"))
+        now = datetime.now(timezone.utc)
+        assert now + timedelta(hours=1.5) <= until <= now + timedelta(hours=2.5)
+        report = _read_json(report_dir / "claim.json")
+        assert report["ok"] is True
+        assert report["outcome"] == "granted"
+        assert report["active_leases"] == 0
+        assert report["checked"] >= 1
+
+        # A redelivered webhook or a repeated /claim must not duplicate the lease.
+        proc = _run("claim.py", _env(
+            repo,
+            report_dir,
+            GITHUB_TOKEN="test-token",
+            GITHUB_REPOSITORY="OpenPolymath/openpolymath",
+            GITHUB_API_URL=gh.api_url,
+            ISSUE_NUMBER="7",
+            COMMENT_BODY="/claim worker-abc123",
+            COMMENT_AUTHOR="alice",
+        ), cwd=repo)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert len(gh.comments(7)) == 1
+        assert _read_json(report_dir / "claim.json")["outcome"] == "already_claimed"
+        assert gh.state.auth_failures == 0
+
+
+def test_claim_refused_at_max_active_claims(simple_repo):
+    repo, report_dir = simple_repo
+    with MockGitHub() as gh:
+        for number in (21, 22, 23):
+            _seed_lease(gh, number, "alice", 3600)
+        gh.add_issue(24, labels=["status:open"])
+        env = _env(
+            repo,
+            report_dir,
+            GITHUB_TOKEN="test-token",
+            GITHUB_REPOSITORY="OpenPolymath/openpolymath",
+            GITHUB_API_URL=gh.api_url,
+            ISSUE_NUMBER="24",
+            COMMENT_BODY="/claim worker-abc123",
+            COMMENT_AUTHOR="alice",
+        )
+        proc = _run("claim.py", env, cwd=repo)
+        assert proc.returncode == 1, proc.stdout + proc.stderr
+        assert "claimed" not in gh.labels(24)
+        comments = gh.comments(24)
+        assert len(comments) == 1
+        refusal = comments[0]["body"].lower()
+        assert "refused" in refusal
+        assert "max_active_claims_per_user" in refusal
+        report = _read_json(report_dir / "claim.json")
+        assert report["ok"] is False
+        assert report["outcome"] == "refused_limit"
+        assert report["active_leases"] == 3
+        assert report["max_active_claims"] == 3
+
+
+def test_release_by_non_holder_is_rejected(simple_repo):
+    repo, report_dir = simple_repo
+    with MockGitHub() as gh:
+        _seed_lease(gh, 31, "alice", 3600)
+        env = _env(
+            repo,
+            report_dir,
+            GITHUB_TOKEN="test-token",
+            GITHUB_REPOSITORY="OpenPolymath/openpolymath",
+            GITHUB_API_URL=gh.api_url,
+            ISSUE_NUMBER="31",
+            COMMENT_BODY="/release worker-bob",
+            COMMENT_AUTHOR="bob",
+        )
+        proc = _run("claim.py", env, cwd=repo)
+        assert proc.returncode == 1, proc.stdout + proc.stderr
+        assert "claimed" in gh.labels(31)
+        assert len(gh.comments(31)) == 1
+        report = _read_json(report_dir / "claim.json")
+        assert report["ok"] is False
+        assert report["outcome"] == "refused_not_holder"
+        assert "alice" in " ".join(report["errors"])
+
+
+def test_release_by_holder_removes_label_and_closes_lease(simple_repo):
+    repo, report_dir = simple_repo
+    with MockGitHub() as gh:
+        _seed_lease(gh, 32, "alice", 3600)
+        env = _env(
+            repo,
+            report_dir,
+            GITHUB_TOKEN="test-token",
+            GITHUB_REPOSITORY="OpenPolymath/openpolymath",
+            GITHUB_API_URL=gh.api_url,
+            ISSUE_NUMBER="32",
+            COMMENT_BODY="/release worker-alice",
+            COMMENT_AUTHOR="alice",
+        )
+        proc = _run("claim.py", env, cwd=repo)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert "claimed" not in gh.labels(32)
+        closing = gh.comments(32)[-1]["body"]
+        assert closing.strip().splitlines()[0].startswith("/release")
+        assert "/claimed-by @alice until" in closing
+        report = _read_json(report_dir / "claim.json")
+        assert report["ok"] is True
+        assert report["outcome"] == "released"
+
+
+def test_claim_ignores_ordinary_issue_comments(simple_repo):
+    repo, report_dir = simple_repo
+    with MockGitHub() as gh:
+        _seed_lease(gh, 33, "alice", 3600)
+        env = _env(
+            repo,
+            report_dir,
+            GITHUB_TOKEN="test-token",
+            GITHUB_REPOSITORY="OpenPolymath/openpolymath",
+            GITHUB_API_URL=gh.api_url,
+            ISSUE_NUMBER="33",
+            COMMENT_BODY="Thanks, I will start on this now.",
+            COMMENT_AUTHOR="bob",
+        )
+        proc = _run("claim.py", env, cwd=repo)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        report = _read_json(report_dir / "claim.json")
+        assert report["outcome"] == "ignored"
+        assert "claimed" in gh.labels(33)
+
+
+# --------------------------------------------------------------------------- #
+# claim-gc mode
+# --------------------------------------------------------------------------- #
+def test_claim_gc_expires_stale_and_malformed_leases(simple_repo):
+    repo, report_dir = simple_repo
+    with MockGitHub() as gh:
+        gh.add_issue(41, labels=["status:open", "claimed"])
+        gh.add_comment(
+            41,
+            "/claimed-by @alice until " + _iso(-72 * 3600),
+            author="referee-bot",
+            created_at=_iso(-72 * 3600),
+        )
+        _seed_lease(gh, 42, "bob", 3600)
+        gh.add_issue(43, labels=["status:open", "claimed"])
+        gh.add_comment(
+            43,
+            "/claimed-by @carol until not-a-date",
+            author="referee-bot",
+            created_at=_iso(-72 * 3600),
+        )
+        env = _env(
+            repo,
+            report_dir,
+            GITHUB_TOKEN="test-token",
+            GITHUB_REPOSITORY="OpenPolymath/openpolymath",
+            GITHUB_API_URL=gh.api_url,
+        )
+        proc = _run("claim_gc.py", env, cwd=repo)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert "claimed" not in gh.labels(41)
+        assert "claimed" in gh.labels(42)
+        assert "claimed" not in gh.labels(43)
+        release = gh.comments(41)[-1]["body"]
+        assert release.strip().splitlines()[0].startswith("/release")
+        assert "expired" in release.lower()
+        report = _read_json(report_dir / "claim-gc.json")
+        assert report["ok"] is True
+        assert report["checked"] == 3
+        assert report["expired"] == 2
+        assert report["kept"] == 1
+        assert report["ttl_hours"] == 2.0
+
+
+# --------------------------------------------------------------------------- #
+# attribution-sync mode
+# --------------------------------------------------------------------------- #
+def _sha256_text(text):
+    return "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _verified_doc(*, contributors=None, joint="Stale Collaboration"):
+    contributor_lines = "\n".join(
+        "  - name: " + json.dumps(item["name"]) + "\n    score: " + str(item["score"])
+        for item in (contributors or [{"name": "Old Timer", "score": 99.0}])
+    )
+    return "\n".join(
+        [
+            "---",
+            'schema_version: "1.0"',
+            "id: openpolymath.number_theory.primes",
+            'title: "Infinitely many primes"',
+            "domain: number_theory",
+            "lean_file: " + LEAN_PATH,
+            "status: verified",
+            'source_ref: "Euclid, Elements IX.20"',
+            "dependencies: []",
+            "contributors:",
+            contributor_lines,
+            'joint_attribution: "' + joint + '"',
+            'trajectory_hash: "' + _sha256_text("trajectory") + '"',
+            'dag_hash: ""',
+            'created_at: "2026-01-01T00:00:00Z"',
+            'updated_at: "2026-01-01T00:00:00Z"',
+            "---",
+            "",
+            "# Infinitely many primes",
+            "",
+            "The proof follows Euclid, Elements IX.20.",
+            "",
+        ]
+    )
+
+
+RSI_BASE_LEAN = """import Mathlib.Data.Nat.Prime.Infinite
+
+namespace OpenPolymath.NumberTheory
+
+theorem exists_prime_gt (n : Nat) : ∃ p, n < p ∧ p.Prime := by
+  have hprime : ∀ m : Nat, ∃ q, m < q ∧ q.Prime := fun m => Nat.exists_infinite_primes m
+  obtain p, hpn, hp := hprime n
+  have step_one : n < p := hpn
+  have step_two : p.Prime := hp
+  have step_pair : n < p ∧ p.Prime := ⟨step_one, step_two⟩
+  exact ⟨p, step_one, step_two⟩
+
+end OpenPolymath.NumberTheory
+"""
+
+RSI_HEAD_LEAN = LEAN_MODULE_PROVED
+
+
+def _build_rsi_repo(tmp_path, *, manifest, head_lean, base_lean=RSI_BASE_LEAN, head_doc=None, base_doc=None, author_changes=True):
+    root = write_repo(
+        tmp_path / "repo",
+        {
+            LEAN_PATH: base_lean,
+            DOC_PATH: base_doc if base_doc is not None else _verified_doc(),
+            "lakefile.toml": 'name = "openpolymath"\n',
+        },
+        manifest=manifest,
+    )
+    init_git_repo(root)
+    base = commit_all(root, "base", name="Ada Lovelace", email="ada@example.com")
+    (root / LEAN_PATH).write_text(head_lean, encoding="utf-8")
+    (root / DOC_PATH).write_text(head_doc if head_doc is not None else _verified_doc(), encoding="utf-8")
+    commit_all(root, "head", name="Bob Stone", email="bob@example.com")
+    return root, base
+
+
+def test_attribution_verify_rsi_cross_branch_failure(tmp_path):
+    root = write_repo(
+        tmp_path / "repo",
+        {
+            LEAN_PATH: LEAN_MODULE_PROVED,
+            DOC_PATH: "placeholder\n",
+            "lakefile.toml": 'name = "openpolymath"\n',
+        },
+        manifest=manifest_text(cross_branch=True),
+    )
+    init_git_repo(root)
+    base = commit_all(root, "base")
+    report_dir = tmp_path / "reports"
+    report_dir.mkdir()
+    (report_dir / "changed-files.txt").write_text(LEAN_PATH + "\n", encoding="utf-8")
+    (report_dir / "change.diff").write_text(
+        unified_diff(LEAN_PATH, LEAN_MODULE_PROVED, LEAN_MODULE_PROVED + "\n-- edited\n"),
+        encoding="utf-8",
+    )
+    env = _env(
+        root,
+        report_dir,
+        IS_PR="true",
+        BASE_SHA=base,
+        PR_AUTHOR="alice",
+        EXTRACTOR_BACKEND="source",
+    )
+    proc = _run("attribution.py", env, cwd=root)
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    report = _read_json(report_dir / "attribution.json")
+    assert report["ok"] is False
+    rsi = report["rsi"]
+    assert rsi["status"] == "failed"
+    assert rsi["ok"] is False
+    rules = {violation["rule"] for violation in rsi["violations"]}
+    assert "cross_branch_bridge" in rules
+    gate = rsi["details"]["gates"]["cross_branch_bridge"]
+    assert gate["status"] == "failed"
+    assert report["violations"]
+    assert any(violation["rule"] == "cross_branch_bridge" for violation in report["violations"])
+
+
+def test_attribution_verify_rsi_compression_gate_passes(tmp_path):
+    root, base = _build_rsi_repo(tmp_path, manifest=manifest_text(), head_lean=RSI_HEAD_LEAN)
+    report_dir = tmp_path / "reports"
+    report_dir.mkdir()
+    (report_dir / "changed-files.txt").write_text(LEAN_PATH + "\n", encoding="utf-8")
+    (report_dir / "change.diff").write_text(
+        unified_diff(LEAN_PATH, RSI_BASE_LEAN, RSI_HEAD_LEAN),
+        encoding="utf-8",
+    )
+    env = _env(
+        root,
+        report_dir,
+        IS_PR="true",
+        BASE_SHA=base,
+        PR_AUTHOR="bob",
+        EXTRACTOR_BACKEND="source",
+    )
+    proc = _run("attribution.py", env, cwd=root)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    report = _read_json(report_dir / "attribution.json")
+    assert report["ok"] is True
+    rsi = report["rsi"]
+    assert rsi["ok"] is True
+    assert rsi["status"] == "passed"
+    compression = rsi["details"]["gates"]["compression_gain"]
+    assert compression["status"] == "passed"
+    assert compression["gain"] is not None
+    assert compression["gain"] >= 0.15
+    assert rsi["base_status"] == "verified"
+    assert rsi["base_dag_supplied"] is True
+
+
+def test_attribution_sync_updates_pair_authors_and_sbom(tmp_path):
+    root = write_repo(
+        tmp_path / "repo",
+        {
+            LEAN_PATH: LEAN_MODULE_PROVED,
+            DOC_PATH: _verified_doc(),
+            "lakefile.toml": 'name = "openpolymath"\n',
+        },
+        manifest=manifest_text(),
+    )
+    init_git_repo(root)
+    base = commit_all(root, "base", name="Ada Lovelace", email="ada@example.com")
+    head_lean = LEAN_MODULE_PROVED.replace(
+        "  obtain ⟨p, hpn, hp⟩ := Nat.exists_infinite_primes n\n  exact ⟨p, hpn, hp⟩",
+        "  rcases Nat.exists_infinite_primes n with ⟨p, hpn, hp⟩\n  refine ⟨p, hpn, hp⟩",
+    )
+    assert head_lean != LEAN_MODULE_PROVED
+    (root / LEAN_PATH).write_text(head_lean, encoding="utf-8")
+    head = commit_all(root, "revise proof", name="Bob Stone", email="bob@example.com")
+    report_dir = tmp_path / "reports"
+    report_dir.mkdir()
+    env = _env(
+        root,
+        report_dir,
+        BASE_SHA=base,
+        HEAD_SHA="HEAD",
+        EXTRACTOR_BACKEND="source",
+        WORKFLOW="push",
+    )
+    proc = _run("attribution_sync.py", env, cwd=root)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    report = _read_json(report_dir / "attribution-sync.json")
+    assert report["ok"] is True
+    assert report["checked"] == 1
+    assert report["synced"] == 1
+    pair = report["pairs"][0]
+    assert pair["ok"] is True
+    assert pair["status"] == "verified"
+    assert pair["roots"]
+    assert "source-heuristic" in pair["backend"]
+
+    parsed = parse_frontmatter_text((root / DOC_PATH).read_text(encoding="utf-8"))
+    assert parsed.ok
+    names = [entry["name"] for entry in parsed.mapping["contributors"]]
+    assert "Ada Lovelace" in names
+    assert "Bob Stone" in names
+    scores = [float(entry["score"]) for entry in parsed.mapping["contributors"]]
+    assert scores == sorted(scores, reverse=True)
+    assert parsed.mapping["joint_attribution"] == JOINT
+    assert list(parsed.mapping.keys())[-1] == "joint_attribution"
+
+    authors_text = (root / "AUTHORS.md").read_text(encoding="utf-8")
+    non_empty = [line for line in authors_text.splitlines() if line.strip()]
+    assert non_empty[-1] == "**" + JOINT + "**"
+    rows = [line for line in non_empty if line.startswith("| ") and "Contributor" not in line and "---" not in line]
+    assert rows
+    row_scores = [float(line.rsplit("|", 2)[-2].strip()) for line in rows]
+    assert row_scores == sorted(row_scores, reverse=True)
+    assert any("Ada Lovelace" in line for line in rows)
+    assert any("Bob Stone" in line for line in rows)
+
+    sbom = _read_json(report_dir / "sbom.json")
+    assert sbom["totals"]["infrastructure"] >= 1
+    entry = sbom["infrastructure"][0]
+    assert {"name", "module", "kind"} <= set(entry)
+
+    # Attribution sync must never commit or push: the head commit stays HEAD and
+    # the regenerated artifacts are plain working-tree changes.
+    log = subprocess.run(
+        ["git", "log", "--format=%H", "-n", "2"],
+        cwd=str(root),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert log.returncode == 0
+    assert log.stdout.split()[0] == head
+    status = subprocess.run(
+        ["git", "status", "--short"],
+        cwd=str(root),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert DOC_PATH in status.stdout.replace("\\", "/")
+    assert "AUTHORS.md" in status.stdout
+
+
+# --------------------------------------------------------------------------- #
+# summarize mode
+# --------------------------------------------------------------------------- #
+def test_summarize_emits_the_four_outputs(simple_repo):
+    repo, report_dir = simple_repo
+    (report_dir / "changed-files.txt").write_text("docs/readme.md\n", encoding="utf-8")
+    proc = _run("static_admission.py", _env(repo, report_dir), cwd=repo)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    proc = _run(
+        "kernel_check.py",
+        _env(repo, report_dir, SANDBOX="local", ALLOW_LOCAL="false"),
+        cwd=repo,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    proc = _run("attribution.py", _env(repo, report_dir), cwd=repo)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    outputs = report_dir.parent / "github-output.txt"
+    step_summary = report_dir.parent / "step-summary.md"
+    env = _env(
+        repo,
+        report_dir,
+        MODE="verify",
+        GITHUB_OUTPUT=str(outputs),
+        GITHUB_STEP_SUMMARY=str(step_summary),
+    )
+    proc = _run("summarize.py", env, cwd=repo)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    values = _read_outputs(outputs)
+    assert values["verdict"] == "pass"
+    assert values["checked"] == "1"
+    assert values["sorry-count"] == "0"
+    assert json.loads(values["changed-paths"]) == ["docs/readme.md"]
+    text = step_summary.read_text(encoding="utf-8")
+    assert "RosettaLean summary" in text
+    assert "PASS" in text
+
+
+def test_summarize_fails_closed_on_missing_reports_and_unknown_mode(simple_repo):
+    repo, report_dir = simple_repo
+    outputs = report_dir.parent / "github-output.txt"
+    env = _env(repo, report_dir, MODE="verify", GITHUB_OUTPUT=str(outputs))
+    proc = _run("summarize.py", env, cwd=repo)
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    missing_values = _read_outputs(outputs)
+    assert missing_values["verdict"] == "fail"
+    assert missing_values["checked"] == "0"
+    assert missing_values["sorry-count"] == "0"
+    assert json.loads(missing_values["changed-paths"]) == []
+    assert "is missing" in proc.stdout
+
+    unknown_out = report_dir.parent / "github-output-unknown.txt"
+    proc = _run(
+        "summarize.py",
+        _env(repo, report_dir, MODE="deploy", GITHUB_OUTPUT=str(unknown_out)),
+        cwd=repo,
+    )
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "unknown mode" in proc.stdout
+    assert _read_outputs(unknown_out)["verdict"] == "fail"
+
+
+# --------------------------------------------------------------------------- #
+# action.yml contract
+# --------------------------------------------------------------------------- #
+def test_action_yml_mode_contract_and_input_validation(tmp_path):
+    data = yaml.safe_load((ROOT / "action" / "action.yml").read_text(encoding="utf-8"))
+    inputs = data["inputs"]
+    assert inputs["mode"]["default"] == "verify"
+    for mode in ("verify", "claim", "claim-gc", "attribution-sync"):
+        assert mode in inputs["mode"]["description"]
+    assert inputs["sandbox"]["default"] == "docker"
+    for sandbox in ("docker", "auto", "local"):
+        assert sandbox in inputs["sandbox"]["description"]
+    assert inputs["allow-local"]["default"] == "false"
+
+    outputs = data["outputs"]
+    for name in ("verdict", "checked", "sorry-count", "changed-paths"):
+        expected = "$" + "{{ steps.summarize.outputs." + name + " }}"
+        assert outputs[name]["value"] == expected
+    for name in ("report", "attribution", "contributor-block"):
+        assert name in outputs
+
+    steps = data["runs"]["steps"]
+    ids = {step.get("id"): step for step in steps if step.get("id")}
+    assert ids["validate"]["run"].count("validate_inputs.py") == 1
+    assert ids["summarize"] is steps[-1]
+    assert ids["summarize"]["if"] == "always()"
+    assert "summarize.py" in ids["summarize"]["run"]
+    assert "steps.validate.outputs.mode" in ids["summarize"]["env"]["MODE"]
+
+    for script in ("static_admission.py", "kernel_check.py", "attribution.py", "comment.py", "combine.py"):
+        step = next(step for step in steps if script in str(step.get("run", "")))
+        assert "steps.validate.outputs.mode == 'verify'" in str(step.get("if", ""))
+
+    kernel = ids["kernel"]
+    assert kernel["env"]["SANDBOX"] == "$" + "{{ inputs.sandbox }}"
+    assert kernel["env"]["ALLOW_LOCAL"] == "$" + "{{ inputs.allow-local }}"
+    assert "allow-local-sandbox" not in inputs
+
+    resolve = ids["sandbox_image"]
+    assert "resolve_sandbox_image.py" in resolve["run"]
+    build = next(step for step in steps if "docker build" in str(step.get("run", "")))
+    assert "--build-arg" in build["run"]
+    assert "LEAN_TOOLCHAIN" in build["run"]
+    assert build["env"]["IMAGE"] == "$" + "{{ steps.sandbox_image.outputs.image }}"
+    lake_cache = ids["lake-cache"]
+    assert "steps.sandbox_image.outputs.toolchain-hash" in lake_cache["with"]["key"]
+
+    claim = ids["claim"]
+    for key in ("GITHUB_TOKEN", "GITHUB_REPOSITORY", "GITHUB_API_URL", "ISSUE_NUMBER", "COMMENT_BODY", "COMMENT_AUTHOR", "CONFIG"):
+        assert key in claim["env"]
+    claim_gc = ids["claim_gc"]
+    for key in ("GITHUB_TOKEN", "GITHUB_REPOSITORY", "GITHUB_API_URL", "CONFIG"):
+        assert key in claim_gc["env"]
+    sync = ids["attribution_sync"]
+    for key in ("GITHUB_WORKSPACE", "BASE_SHA", "HEAD_SHA", "CONFIG", "WORKFLOW"):
+        assert key in sync["env"]
+
+    # The whitelist logic actually executes, and unknown values fail closed.
+    outputs_path = tmp_path / "validate-output.txt"
+    validate_env = _validation_env(
+        MODE="claim-gc", SANDBOX="auto", ALLOW_LOCAL="false", GITHUB_OUTPUT=str(outputs_path)
+    )
+    proc = _run("validate_inputs.py", validate_env, cwd=ROOT)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    values = _read_outputs(outputs_path)
+    assert values["mode"] == "claim-gc"
+    assert values["sandbox"] == "auto"
+    assert values["allow-local"] == "false"
+
+    proc = _run(
+        "validate_inputs.py",
+        _validation_env(MODE="bogus", SANDBOX="docker", ALLOW_LOCAL="false"),
+        cwd=ROOT,
+    )
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "unsupported mode" in proc.stdout
+
+    proc = _run(
+        "validate_inputs.py",
+        _validation_env(MODE="verify", SANDBOX="true", ALLOW_LOCAL="false"),
+        cwd=ROOT,
+    )
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "unsupported sandbox" in proc.stdout
+
+    proc = _run(
+        "validate_inputs.py",
+        _validation_env(MODE="verify", SANDBOX="docker", ALLOW_LOCAL="yes"),
+        cwd=ROOT,
+    )
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "true" in proc.stdout and "false" in proc.stdout
+
+
+def _validation_env(**extra):
+    env = dict(os.environ)
+    for key in list(env):
+        if key.startswith("GITHUB_") or key in (
+            "MODE",
+            "SANDBOX",
+            "ALLOW_LOCAL",
+            "ALLOW_LOCAL_SANDBOX",
+            "REPORT_DIR",
+            "CONFIG",
+        ):
+            env.pop(key, None)
+    env.update({key: str(value) for key, value in extra.items()})
+    return env
+
+
+def test_resolve_sandbox_image_hashes_the_toolchain(tmp_path):
+    root = write_repo(
+        tmp_path / "repo",
+        {"lakefile.toml": 'name = "openpolymath"\n'},
+        manifest=manifest_text(),
+    )
+    report_dir = tmp_path / "reports"
+    report_dir.mkdir()
+    outputs = tmp_path / "image-output.txt"
+    env = _env(
+        root,
+        report_dir,
+        IMAGE="rosettalean/verifier:0.1.0",
+        GITHUB_OUTPUT=str(outputs),
+    )
+    proc = _run("resolve_sandbox_image.py", env, cwd=root)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    values = _read_outputs(outputs)
+    toolchain = "leanprover/lean4:v4.36.0"
+    digest = hashlib.sha256(toolchain.encode("utf-8")).hexdigest()[:12]
+    assert values["toolchain"] == toolchain
+    assert values["toolchain-source"] == "lean-toolchain"
+    assert values["toolchain-hash"] == digest
+    assert values["image"] == "rosettalean/verifier:" + digest
+    assert values["image-repository"] == "rosettalean/verifier"
+
+    (root / "lean-toolchain").unlink()
+    fallback_outputs = tmp_path / "image-output-fallback.txt"
+    proc = _run(
+        "resolve_sandbox_image.py",
+        _env(root, report_dir, GITHUB_OUTPUT=str(fallback_outputs)),
+        cwd=root,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    fallback = _read_outputs(fallback_outputs)
+    assert fallback["toolchain"] == toolchain
+    assert fallback["toolchain-source"] == "rosettalean.toml"
+    assert fallback["image"] == "rosettalean/verifier:" + digest

@@ -9,16 +9,25 @@ keywords but are not code:
 * `sorry_free` is a perfectly ordinary identifier.
 
 A substring matcher gets all four wrong. This lexer therefore produces a token
-stream with comments and string bodies separated out, so every rule in
-`rules.py` can match on *code tokens only* while still preserving line/column
-information for review comments.
+stream with comments and string bodies separated out.
+
+Two Lean-specific hazards are handled explicitly:
+
+1. **Identifier obfuscation.** Lean lets any unicode identifier be quoted with
+   French quotes (`«sorryAx»`) and any name be rooted with `_root_.`; both are
+   normalisation layers that must be stripped *before* rule matching, otherwise
+   `«sorryAx»` or `_root_.sorryAx` slip past the keyword rules.
+2. **Interpolated strings.** `s!"{sorryAx ...}"`, `m!"..."` and `f!"..."` contain
+   Lean expressions inside braces. Swallowing the whole interpolation as an opaque
+   string literal would hide executable code from the scanner, so the expressions
+   are tokenized recursively and emitted as ordinary tokens.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 
-IDENT_START = "_«\\"
+IDENT_START = "_«"
 IDENT_EXTRA = "_'«»"
 SUBSCRIPTS = "₀₁₂₃₄₅₆₇₈₉"
 WHITESPACE = " \t\r\n\f\v"
@@ -32,7 +41,7 @@ class Token:
     value: str
     line: int  # 1-based
     col: int  # 1-based, unicode codepoint offsets within the line
-    start: int  # byte-ish offset (python string offset) of the first character
+    start: int  # offset of the first character
     end: int  # offset one past the last character
 
     def is_code(self) -> bool:
@@ -40,6 +49,55 @@ class Token:
 
     def __repr__(self) -> str:  # pragma: no cover - debugging aid
         return f"Token({self.kind!r}, {self.value!r}, {self.line}:{self.col})"
+
+
+def _split_identifier_segments(value: str) -> list[str]:
+    """Split a dotted Lean name, respecting French-quoted segments."""
+    segments: list[str] = []
+    buffer: list[str] = []
+    in_quotes = False
+    for ch in value:
+        if ch == "«" and not in_quotes:
+            in_quotes = True
+            continue
+        if ch == "»" and in_quotes:
+            in_quotes = False
+            continue
+        if ch == "." and not in_quotes:
+            if buffer:
+                segments.append("".join(buffer))
+                buffer = []
+            continue
+        buffer.append(ch)
+    if buffer:
+        segments.append("".join(buffer))
+    return segments
+
+
+def normalize_identifier(value: str) -> str:
+    """Strip obfuscation layers from a Lean identifier.
+
+    * `«sorryAx»` -> `sorryAx`
+    * `_root_.sorryAx` -> `sorryAx`
+    * `Nat.«sorryAx»` -> `Nat.sorryAx`
+    * `_root_.IO.Process.spawn` -> `IO.Process.spawn`
+
+    Non-identifier input is returned unchanged.
+    """
+    if not value:
+        return value
+    segments = _split_identifier_segments(value)
+    if not segments:
+        return value
+    if segments[0] == "_root_":
+        segments = segments[1:]
+    if not segments:
+        return value
+    return ".".join(segments)
+
+
+def _is_obfuscated(value: str) -> bool:
+    return normalize_identifier(value) != value
 
 
 def _is_ident_start(ch: str) -> bool:
@@ -51,16 +109,26 @@ def _is_ident_rest(ch: str) -> bool:
 
 
 class _Scanner:
-    def __init__(self, text: str) -> None:
+    def __init__(self, text: str, *, line_offset: int = 0, col_offset: int = 0, pos_offset: int = 0) -> None:
         self.text = text
         self.n = len(text)
         self.i = 0
         self.line = 1
         self.line_start = 0
+        self.line_offset = line_offset
+        self.col_offset = col_offset
+        self.pos_offset = pos_offset
 
     # -- position handling -------------------------------------------------
     def emit(self, kind: str, value: str, start: int, start_line: int, start_col: int) -> Token:
-        return Token(kind, value, start_line, start_col, start, self.i)
+        return Token(
+            kind,
+            value,
+            start_line + self.line_offset,
+            start_col,
+            start + self.pos_offset,
+            self.i + self.pos_offset,
+        )
 
     def advance_newlines(self, from_idx: int, to_idx: int) -> None:
         segment = self.text[from_idx:to_idx]
@@ -70,14 +138,17 @@ class _Scanner:
             self.line_start = from_idx + segment.rfind("\n") + 1
 
     def col_of(self, idx: int) -> int:
-        return idx - self.line_start + 1
+        base = idx - self.line_start + 1
+        if self.line == 1:
+            return base + self.col_offset
+        return base
 
     # -- literal recognition ----------------------------------------------
     def try_string(self) -> int | None:
         """Return the end offset of a string literal starting at self.i, else None.
 
-        Recognises plain strings, raw strings with `#` delimiters and the
-        interpolated `s!"..."` / `m!"..."` / `f!"..."` forms.
+        Recognises plain strings, raw strings with hash delimiters and (for
+        non-interpolated cases) the interpolated s!/m!/f! forms.
         """
         t = self.text
         i = self.i
@@ -101,7 +172,6 @@ class _Scanner:
             raw = False
         else:
             return None
-        # j points at the opening quote
         k = j + 1
         while k < self.n:
             ch = t[k]
@@ -109,7 +179,6 @@ class _Scanner:
                 k += 2
                 continue
             if ch == '"':
-                # count closing hashes
                 h = 0
                 while k + 1 + h < self.n and t[k + 1 + h] == "#":
                     h += 1
@@ -118,8 +187,6 @@ class _Scanner:
                 k += 1
                 continue
             k += 1
-        # Unterminated string: consume to EOF so downstream rules cannot be
-        # smuggled into a fake "string" that the lexer would gobble forever.
         return self.n
 
     def try_char(self) -> int | None:
@@ -132,7 +199,6 @@ class _Scanner:
             return None
         if t[j] == "\\":
             j += 2
-            # optional `x` hex escapes are short; just look for the closing quote
             while j < self.n and j < i + 12 and t[j] != "'":
                 j += 1
             if j < self.n and t[j] == "'":
@@ -168,14 +234,127 @@ class _Scanner:
         return self.n if k < 0 else k
 
 
-def tokenize(text: str, *, include_comments: bool = True) -> list[Token]:
+def _find_interpolation_end(text: str, start: int) -> int | None:
+    """Given *start* at the first char after an interpolation brace, return the
+    index of the matching closing brace (exclusive), or None."""
+    depth = 1
+    i = start
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == '"':
+            # skip a nested string literal, honouring escapes
+            i += 1
+            while i < n:
+                if text[i] == "\\":
+                    i += 2
+                    continue
+                if text[i] == '"':
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "{":
+            depth += 1
+            i += 1
+            continue
+        if ch == "}":
+            depth -= 1
+            if depth == 0:
+                return i
+            i += 1
+            continue
+        i += 1
+    return None
+
+
+def _tokenize_interpolated(sc: _Scanner, prefix_end: int) -> list[Token]:
+    """Tokenize an interpolated string starting at the opening quote.
+
+    Emits one opaque string token per literal chunk (the first one carries the
+    s!/m!/f! prefix) and recursively tokenizes every {expression} in between.
+    """
+    tokens: list[Token] = []
+    t = sc.text
+    quote_index = prefix_end  # index of the opening quote
+    start = sc.i
+    start_line, start_col = sc.line, sc.col_of(sc.i)
+    chunk_start = start
+    i = quote_index + 1
+    while i < sc.n:
+        ch = t[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == '"':
+            # closing quote: emit the tail chunk including the quote
+            chunk = t[chunk_start : i + 1]
+            if chunk:
+                tokens.append(Token("str", chunk, start_line, start_col, chunk_start + sc.pos_offset, i + 1 + sc.pos_offset))
+            sc.i = i + 1
+            sc.advance_newlines(chunk_start, i + 1)
+            return tokens
+        if ch == "{":
+            inner_start = i + 1
+            end = _find_interpolation_end(t, inner_start)
+            if end is None:
+                # malformed interpolation: treat the rest as a string so the
+                # lexer never invents code that is not there
+                chunk = t[chunk_start : sc.n]
+                tokens.append(Token("str", chunk, start_line, start_col, chunk_start + sc.pos_offset, sc.n + sc.pos_offset))
+                sc.i = sc.n
+                sc.advance_newlines(chunk_start, sc.n)
+                return tokens
+            chunk = t[chunk_start:i]
+            if chunk:
+                tokens.append(Token("str", chunk, start_line, start_col, chunk_start + sc.pos_offset, i + sc.pos_offset))
+            inner_line = sc.line + t[chunk_start:i].count("\n")
+            inner_col = sc.col_of(chunk_start) + (i - chunk_start) + 1 if t[chunk_start:i].count("\n") == 0 else 1
+            inner = t[inner_start:end]
+            inner_tokens = tokenize(
+                inner,
+                line_offset=(inner_line - 1),
+                col_offset=(inner_col - 1),
+                pos_offset=(inner_start + sc.pos_offset),
+            )
+            tokens.extend(token for token in inner_tokens if token.kind != "eof")
+            # advance scanner state across the expression
+            sc.advance_newlines(chunk_start, end + 1)
+            sc.i = end + 1
+            start_line, start_col = sc.line, sc.col_of(sc.i)
+            chunk_start = sc.i
+            i = sc.i
+            continue
+        if ch == "\n":
+            pass
+        i += 1
+    # unterminated
+    chunk = t[chunk_start : sc.n]
+    if chunk:
+        tokens.append(Token("str", chunk, start_line, start_col, chunk_start + sc.pos_offset, sc.n + sc.pos_offset))
+    sc.i = sc.n
+    sc.advance_newlines(chunk_start, sc.n)
+    return tokens
+
+
+def tokenize(
+    text: str,
+    *,
+    include_comments: bool = True,
+    line_offset: int = 0,
+    col_offset: int = 0,
+    pos_offset: int = 0,
+) -> list[Token]:
     """Tokenize Lean 4 source text.
 
-    Comments are emitted as tokens of kind `comment` when *include_comments* is
-    true (needed for line numbers and for tools that want to see them); every
-    rule engine filters them out anyway.
+    Comments are emitted when *include_comments* is true; rule engines filter
+    them out anyway. `line_offset`/`col_offset`/`pos_offset` support recursive
+    tokenization of interpolated expression fragments.
     """
-    sc = _Scanner(text)
+    sc = _Scanner(text, line_offset=line_offset, col_offset=col_offset, pos_offset=pos_offset)
     tokens: list[Token] = []
     text_len = sc.n
     while sc.i < text_len:
@@ -191,7 +370,6 @@ def tokenize(text: str, *, include_comments: bool = True) -> list[Token]:
             sc.i = j
             continue
 
-        # block / line comments
         if text.startswith("/-", i):
             end = sc.try_block_comment()
             assert end is not None
@@ -213,7 +391,11 @@ def tokenize(text: str, *, include_comments: bool = True) -> list[Token]:
                 tokens.append(tok)
             continue
 
-        # string and character literals
+        # interpolated strings: s!"..." / m!"..." / f!"..."
+        if i + 2 < text_len and text[i] in "smf" and text[i + 1] == "!" and text[i + 2] == '"':
+            tokens.extend(_tokenize_interpolated(sc, i + 2))
+            continue
+
         s_end = sc.try_string()
         if s_end is not None:
             raw = text[i:s_end]
@@ -231,25 +413,21 @@ def tokenize(text: str, *, include_comments: bool = True) -> list[Token]:
                 sc.i = c_end
                 tokens.append(tok)
                 continue
-            # lone quote: emit as symbol and move on
             sc.i = i + 1
-            tokens.append(Token("sym", "'", start_line, start_col, i, sc.i))
+            tokens.append(sc.emit("sym", "'", i, start_line, start_col))
             continue
 
-        # command tokens: '#' immediately followed by an identifier
         if ch == "#" and i + 1 < text_len and _is_ident_start(text[i + 1]):
             j = i + 1
             while j < text_len and (text[j].isalnum() or text[j] in "_'"):
                 j += 1
-            # absorb trailing '!' of #eval! style commands
             if j < text_len and text[j] == "!":
                 j += 1
             raw = text[i:j]
-            tokens.append(Token("cmd", raw, start_line, start_col, i, j))
+            tokens.append(sc.emit("cmd", raw, i, start_line, start_col))
             sc.i = j
             continue
 
-        # numeric literals
         if ch.isdigit():
             j = i
             if text.startswith("0x", i) or text.startswith("0X", i) or text.startswith("0b", i) \
@@ -264,7 +442,6 @@ def tokenize(text: str, *, include_comments: bool = True) -> list[Token]:
                     j += 1
                     while j < text_len and (text[j].isdigit() or text[j] == "_"):
                         j += 1
-                # scientific / decimal exponent suffix
                 if j < text_len and text[j] in "eE":
                     k = j + 1
                     if k < text_len and text[k] in "+-":
@@ -273,14 +450,12 @@ def tokenize(text: str, *, include_comments: bool = True) -> list[Token]:
                         j = k
                         while j < text_len and text[j].isdigit():
                             j += 1
-            tokens.append(Token("num", text[i:j], start_line, start_col, i, j))
+            tokens.append(sc.emit("num", text[i:j], i, start_line, start_col))
             sc.i = j
             continue
 
-        # identifiers (including dotted qualified names)
         if _is_ident_start(ch):
             j = i
-            # '«' quoted identifiers swallow until '»'
             if ch == "«":
                 close = text.find("»", i + 1)
                 j = text_len if close < 0 else close + 1
@@ -291,51 +466,45 @@ def tokenize(text: str, *, include_comments: bool = True) -> list[Token]:
                         j += 1
                         continue
                     if text[j] == "." and j + 1 < text_len and _is_ident_start(text[j + 1]):
-                        # avoid swallowing '..' range notation
                         j += 2
                         continue
                     break
-            tokens.append(Token("ident", text[i:j], start_line, start_col, i, j))
+            tokens.append(sc.emit("ident", text[i:j], i, start_line, start_col))
             sc.i = j
             continue
 
-        # multi-character symbols worth keeping atomic
         two = text[i:i + 2]
         if two in (":=", "=>", "->", "<-", "..", "::"):
-            tokens.append(Token("sym", two, start_line, start_col, i, i + 2))
+            tokens.append(sc.emit("sym", two, i, start_line, start_col))
             sc.i = i + 2
             continue
 
-        tokens.append(Token("sym", ch, start_line, start_col, i, i + 1))
+        tokens.append(sc.emit("sym", ch, i, start_line, start_col))
         sc.i = i + 1
 
-    tokens.append(Token("eof", "", sc.line, sc.col_of(sc.i), text_len, text_len))
+    tokens.append(sc.emit("eof", "", sc.i, sc.line, sc.col_of(sc.i)))
     return tokens
 
 
 def code_tokens(tokens: list[Token]) -> list[Token]:
     """Drop comment and EOF tokens, keeping string/char literals as opaque tokens."""
-    return [t for t in tokens if t.kind not in ("comment", "eof")]
+    return [token for token in tokens if token.kind not in ("comment", "eof")]
 
 
 def token_stream_text(tokens: list[Token]) -> str:
     """Render tokens with a single space between them (used for signature comparison)."""
-    return " ".join(t.value for t in tokens)
+    return " ".join(token.value for token in tokens)
 
 
 def strip_comments(text: str) -> str:
-    """Return the source with comments replaced by equivalent newlines.
-
-    Line numbering is preserved so diagnostics derived from the stripped text
-    still point at the original lines.
-    """
+    """Return the source with comments replaced by equivalent newlines."""
     out: list[str] = []
     last = 0
-    for tok in tokenize(text, include_comments=True):
-        if tok.kind != "comment":
+    for token in tokenize(text, include_comments=True):
+        if token.kind != "comment":
             continue
-        out.append(text[last:tok.start])
-        out.append("\n" * text[tok.start:tok.end].count("\n"))
-        last = tok.end
+        out.append(text[last:token.start])
+        out.append("\n" * text[token.start:token.end].count("\n"))
+        last = token.end
     out.append(text[last:])
     return "".join(out)

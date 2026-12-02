@@ -30,6 +30,10 @@ rosettalean-translate --base-url http://localhost:11434/v1 --model qwen2.5-coder
 Environment fallbacks: `ROSETTALEAN_BASE_URL`, `ROSETTALEAN_API_KEY`,
 `ROSETTALEAN_REASONING_MODEL`, `ROSETTALEAN_EXECUTION_MODEL`.
 
+Local endpoints (`localhost`, `127.0.0.1`, `::1`) are contacted through an opener
+with an empty proxy map, so a system `HTTP(S)_PROXY` cannot turn a local Ollama
+call into an HTTP 502.
+
 ## Retrieval alignment (RAG hook)
 
 `rag.py` — BM25 over a JSONL corpus of declarations

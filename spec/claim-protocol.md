@@ -62,6 +62,25 @@ the timeline alone:
 Both modes are implemented by the worker's `ClaimCoordinator`; the bot lease is preferred
 when present.
 
+## 3b. Lease expiry and concurrency caps
+
+* The lease TTL comes from `[claims].ttl_hours` (default **2 hours**).
+* A claim older than the TTL **must be ignored** by every implementation. An
+  expired claim never blocks the issue: this is the fix for the "dead worker
+  locks the issue forever" failure mode.
+* `[claims].max_active_claims_per_user` (default **3**) caps how many live
+  leases one login may hold. The Action `claim` mode enforces the cap when it
+  receives `/claim`; over-limit requests are refused with a comment and **must
+  not** add the `claimed` label.
+* `claim-gc` mode runs on a schedule: it removes `claimed` labels whose latest
+  lease has expired and posts an explanatory `/release`.
+* `/renew` extends a lease but **must not** post a second `/claim`; a renewal
+  keeps the original claim position for the deterministic tie-break.
+* When a referee bot is configured but has not answered yet, implementations
+  should wait at least one or two polling periods before falling back to the
+  deterministic rule, so two workers cannot both conclude they won while the
+  bot is about to grant the lease.
+
 ## 4. Failure handling
 
 | Situation | Worker behaviour |

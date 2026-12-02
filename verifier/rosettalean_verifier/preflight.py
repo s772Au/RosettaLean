@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Iterable
 
 from .diff import FilePatch
-from .rules import DEFAULT_RULES, RuleSet, Violation
+from .rules import DEFAULT_RULES, RuleSet, Violation, structural_hazards
 from .tokenize import Token, tokenize
 
 FileLoader = Callable[[str], "str | None"]
@@ -65,8 +65,9 @@ def scan_tokens(
     source: str,
     rule_set: RuleSet,
 ) -> list[Violation]:
+    token_list = list(tokens)
     violations: list[Violation] = []
-    for rule, token in rule_set.evaluate(tokens):
+    for rule, token in rule_set.evaluate(token_list):
         violations.append(
             Violation(
                 rule=rule.id,
@@ -78,6 +79,25 @@ def scan_tokens(
                 line=token.line,
                 column=token.col,
                 snippet=_snippet_at(source, token.line) or token.value,
+            )
+        )
+    for hazard in structural_hazards(
+        token_list,
+        forbidden_attributes=rule_set.attribute_blocklist(),
+        forbidden_import_prefixes=rule_set.import_blocklist(),
+        shadowed_names=rule_set.shadow_blocklist(),
+    ):
+        violations.append(
+            Violation(
+                rule=hazard.rule,
+                category=hazard.category,
+                severity="error",
+                message=hazard.message,
+                remediation=hazard.remediation,
+                file=file,
+                line=hazard.token.line,
+                column=hazard.token.col,
+                snippet=_snippet_at(source, hazard.token.line) or hazard.token.value,
             )
         )
     return violations
@@ -122,13 +142,19 @@ def check_source_file(path: str, source: str, *, rule_set: RuleSet | None = None
     return report
 
 
-def check_files(files: Iterable[tuple[str, str]], *, rule_set: RuleSet | None = None) -> PreflightReport:
+def check_files(
+    files: Iterable[tuple[str, str]],
+    *,
+    rule_set: RuleSet | None = None,
+    rule_set_for_path: Callable[[str], RuleSet] | None = None,
+) -> PreflightReport:
     report = PreflightReport()
     rules = rule_set or RuleSet()
     for path, source in files:
+        local_rules = rule_set_for_path(path) if rule_set_for_path is not None else rules
         report.files_scanned.append(path)
         report.lines_scanned += source.count("\n") + 1
-        report.extend(scan_source(path, source, rule_set=rules))
+        report.extend(scan_source(path, source, rule_set=local_rules))
     return report
 
 
@@ -182,25 +208,33 @@ def check_patches(
     patches: list[FilePatch],
     *,
     rule_set: RuleSet | None = None,
+    rule_set_for_path: Callable[[str], RuleSet] | None = None,
     head_loader: FileLoader | None = None,
 ) -> PreflightReport:
-    """Scan added lines of Lean patches; optionally re-scan the full head files."""
+    """Scan added lines of Lean patches; optionally re-scan the full head files.
+
+    `rule_set_for_path` lets callers relax exactly one rule for a file whose
+    paired narrative is legitimately `open_sorry` (see pairs.open_sorry_lean_paths),
+    without weakening the scan for any other file.
+    """
     rules = rule_set or RuleSet()
     report = PreflightReport()
     for patch in patches:
-        for path in patch.touched_paths:
-            if not path.endswith(".lean"):
+        path = patch.new_path or patch.old_path or patch.display_path
+        local_rules = rule_set_for_path(path) if rule_set_for_path is not None else rules
+        for touched in patch.touched_paths:
+            if not touched.endswith(".lean"):
                 continue
-            if path not in report.files_scanned:
-                report.files_scanned.append(path)
-        report.extend(_scan_patch(patch, rules))
+            if touched not in report.files_scanned:
+                report.files_scanned.append(touched)
+        report.extend(_scan_patch(patch, local_rules))
         if head_loader is not None:
             head_path = patch.new_path
             if head_path and head_path.endswith(".lean"):
                 head_text = head_loader(head_path)
                 if head_text is not None:
                     report.lines_scanned += head_text.count("\n") + 1
-                    report.extend(scan_source(head_path, head_text, rule_set=rules))
+                    report.extend(scan_source(head_path, head_text, rule_set=local_rules))
     return report
 
 

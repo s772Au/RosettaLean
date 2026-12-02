@@ -268,10 +268,14 @@ def check_document(
         validate_frontmatter(parsed.mapping, doc_path=doc_path, expected_lean=expected_lean, manifest=manifest)
     )
     if lean_source is not None:
-        rule_set = RuleSet()
+        status = parsed.mapping.get("status")
+        # P1-07: an `open_sorry` module is *allowed* to contain a sorry while the
+        # proof is being written; every dangerous rule (sorryAx, axiom, native_decide,
+        # IO, unsafe...) still applies. A `verified` module allows nothing.
+        disabled = ("sorry",) if status == "open_sorry" else ()
+        rule_set = RuleSet(disabled_rule_ids=disabled)
         source_violations = scan_source(expected_lean or doc_path, lean_source, rule_set=rule_set)
         violations.extend(source_violations)
-        status = parsed.mapping.get("status")
         if status == "verified" and any(
             v.rule in ("sorry", "sorryAx", "axiom", "native_decide") for v in source_violations
         ):
@@ -365,6 +369,28 @@ def check_repository(root: str | Path, manifest: Manifest, *, loader: FileLoader
     return report
 
 
+def open_sorry_lean_paths(patches, *, loader: FileLoader, manifest: Manifest) -> set[str]:
+    """Return changed Lean paths whose paired narrative declares status open_sorry."""
+    from .diff import changed_lean_files
+
+    allowed: set[str] = set()
+    for patch in changed_lean_files(patches):
+        lean_path = _normalize_repo_path(patch.new_path or patch.old_path or "")
+        if not lean_path.endswith(".lean") or manifest.is_registration_file(lean_path):
+            continue
+        try:
+            doc_path = doc_path_for_lean(lean_path)
+        except ValueError:
+            continue
+        text = loader(doc_path)
+        if not text:
+            continue
+        parsed = parse_frontmatter_text(text)
+        if parsed.ok and parsed.mapping.get("status") == "open_sorry":
+            allowed.add(lean_path)
+    return allowed
+
+
 def check_pr(
     patches,
     *,
@@ -390,6 +416,10 @@ def check_pr(
         if not norm.endswith(".lean") or norm in seen_lean:
             continue
         seen_lean.add(norm)
+        if manifest.is_registration_file(norm):
+            # P1-07: the manifest may whitelist root-level registration entry points
+            # (theorems.lean / OpenPolymath.lean) that import the module tree.
+            continue
         if not norm.startswith(manifest.theorems_root + "/"):
             report.violations.append(
                 _v(

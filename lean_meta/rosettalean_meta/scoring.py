@@ -49,6 +49,21 @@ class AttributionConfig:
     round_decimals: int = 2
     include_joint_attribution: bool = True
     bloat_ratio: float = 3.0  # proof AST > bloat_ratio * statement AST => bloat
+    # P1-04 anti-farming: the whole target theorem has a fixed attribution budget,
+    # so splitting a proof into many short lemmas cannot mint extra total credit.
+    total_budget: float = SCORE_SCALE
+    # Trivial wrappers (tiny proof bodies that dissolve no subgoal) are folded out
+    # of attribution: their share is multiplied by trivial_fold_factor.
+    trivial_proof_max: int = 5
+    # A wrapper is only "trivial" when its statement is also tiny: a compact
+    # lemma with a large statement and a short proof is real compression work,
+    # not farming material.
+    trivial_statement_max: int = 8
+    # 'fold' means the wrapper is folded out of the attribution entirely; an
+    # explicit tiny factor is available if a downstream project wants residual
+    # credit instead of zero.
+    trivial_fold_factor: float = 0.0
+    trivial_identity_policy: str = "fold"  # fold | reject
 
     def __post_init__(self) -> None:
         total = sum(float(self.weights.get(key, 0.0)) for key in DEFAULT_WEIGHTS)
@@ -67,6 +82,7 @@ class AttributionConfig:
             min_score=float(manifest.min_score),
             round_decimals=int(manifest.round_decimals),
             include_joint_attribution=bool(manifest.include_joint_attribution),
+            trivial_identity_policy=str(getattr(manifest, "trivial_identity_policy", "fold")),
         )
 
     def as_dict(self) -> dict[str, Any]:
@@ -77,6 +93,11 @@ class AttributionConfig:
             "round_decimals": self.round_decimals,
             "include_joint_attribution": self.include_joint_attribution,
             "bloat_ratio": self.bloat_ratio,
+            "total_budget": self.total_budget,
+            "trivial_proof_max": self.trivial_proof_max,
+            "trivial_statement_max": self.trivial_statement_max,
+            "trivial_fold_factor": self.trivial_fold_factor,
+            "trivial_identity_policy": self.trivial_identity_policy,
         }
 
 
@@ -204,6 +225,22 @@ def score_dag(
             if dep in project:
                 direct_deps.add(dep)
 
+    def is_trivial_wrapper(node_id: str) -> bool:
+        """A tiny proof that dissolves no subgoal earns no meaningful credit."""
+        if node_id in roots:
+            return False
+        node = project[node_id]
+        proof_size = max(0, int(node.get("proof_size", 0)))
+        statement_size = max(0, int(node.get("statement_size", 0)))
+        if proof_size > cfg.trivial_proof_max or statement_size > cfg.trivial_statement_max:
+            return False
+        project_children = [
+            dep
+            for dep in node.get("depends_on", [])
+            if dep in project and dep != node_id
+        ]
+        return not project_children
+
     scores: dict[str, float] = {}
     for node_id, node in project.items():
         statement_size = max(0, int(node.get("statement_size", 0)))
@@ -223,6 +260,11 @@ def score_dag(
             + cfg.weights["depth"] * depth
             + cfg.weights["reuse"] * reuse
         )
+        if is_trivial_wrapper(node_id):
+            if cfg.trivial_identity_policy == "reject":
+                value = 0.0
+            else:
+                value *= cfg.trivial_fold_factor
         scores[node_id] = value * SCORE_SCALE
 
     contributor_map: dict[str, Contributor] = {}
@@ -250,6 +292,14 @@ def score_dag(
         raise ScoringError("no node in the DAG could be attributed to a contributor")
 
     contributors = list(contributor_map.values())
+    raw_total = sum(contributor.score for contributor in contributors)
+    if cfg.total_budget and raw_total > 0:
+        # Fixed attribution budget per target theorem: total credit never grows by
+        # adding more (junk) lemmas, so a real prover cannot be out-farmed by
+        # splitting work into twenty trivial wrappers.
+        scale = float(cfg.total_budget) / raw_total
+        for contributor in contributors:
+            contributor.score *= scale
     for contributor in contributors:
         contributor.contributions.sort(
             key=lambda item: (-float(item["weight"]), str(item["declaration"]))

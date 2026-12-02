@@ -1,7 +1,8 @@
 """Local git operations used by the worker.
 
 The worker clones the *upstream* repository anonymously, verifies locally, and then
-publishes through the GitHub Contents API (so the PAT never has to be embedded in a
+publishes through the GitHub API (Git Data for a single commit, Contents as a
+fallback, so the PAT never has to be embedded in a
 git remote URL). Anything that needs a commit on disk therefore happens here.
 """
 

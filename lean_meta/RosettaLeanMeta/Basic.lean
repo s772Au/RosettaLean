@@ -113,11 +113,11 @@ def loadLocalNames (path : String) : IO (List Name) := do
   let contents ← IO.FS.readFile path
   let lines := contents.splitOn "\n"
   pure <| lines.filterMap fun line =>
-    let trimmed := line.trim
+    let trimmed := line.trimAscii.toString
     if trimmed.isEmpty then none else some (nameFromString trimmed)
 
 /-- Membership test that does not require a decidable equality instance name. -/
 def isLocal (locals : List Name) (n : Name) : Bool :=
-  locals.any fun local => local == n
+  locals.any fun loc => loc == n
 
 end RosettaLeanMeta

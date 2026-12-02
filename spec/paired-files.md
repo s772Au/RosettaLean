@@ -60,6 +60,22 @@ open_sorry -----------------------------------------------> verified
 A `verified` module may only be edited by a PR that keeps the full proof and updates the
 paired narrative. A PR that downgrades `verified` to `open_sorry` fails admission.
 
+## Protocol version and joint attribution
+
+`schema_version` is the integer `1` in v1.0 (legacy string values `"1"` and
+`"1.0"` remain accepted for migration). `joint_attribution` is mandatory and
+must equal `[project].joint_attribution`; renderers MUST append it **after** the
+personal contributor list (frontmatter block, rendered document, `AUTHORS.md`).
+
+## Registration files
+
+A repository may declare root-level **registration entry points** in
+`[paths].registration_files` (default `["theorems.lean", "OpenPolymath.lean"]`).
+These files import the theorem tree and MAY be modified without being part of a
+`.lean`/`.md` pair. They are still Lean sources and still pass the full static
+preflight (no `Lean`/`Lake` imports, no metaprogramming, no `sorry` in
+verified state).
+
 ## Contributor ordering (authoritative)
 
 The attribution engine (see `lean_meta/analysis`) computes a score per contributor from the

@@ -8,7 +8,8 @@ Everything the worker does is local until the very last step:
 4. commit locally and extract the Proof DAG, then score attribution from git blame;
 5. render the paired narrative and assemble the Markdown document;
 6. run the full admission pipeline locally (preflight, pinning, kernel, pairs);
-7. only then publish through the GitHub Contents API and open the PR.
+7. only then publish through the Git Data API as one commit (Contents API
+   fallback) and open the PR.
 
 A failure at any step releases the claim and reports why, so the issue never
 stays locked by a worker that gave up.
@@ -78,26 +79,104 @@ def issue_schema() -> dict[str, Any]:
     return data
 
 
+ISSUE_FORM_HEADINGS = {
+    "theorem id": "theorem_id",
+    "theorem_id": "theorem_id",
+    "lean declaration name": "lean_name",
+    "lean declaration": "lean_name",
+    "lean name": "lean_name",
+    "lean_name": "lean_name",
+    "paired lean file": "lean_file",
+    "paired file": "lean_file",
+    "lean file": "lean_file",
+    "lean_file": "lean_file",
+    "natural-language statement": "statement",
+    "natural language statement": "statement",
+    "statement": "statement",
+    "source reference": "source_ref",
+    "source_ref": "source_ref",
+    "source": "source_ref",
+    "dependencies": "dependencies",
+    "domain": "domain",
+}
+
+
+def _clean_form_value(value: str) -> str:
+    text = value.strip()
+    if text in ("_No response_", "No response", "None"):
+        return ""
+    if len(text) >= 2 and text.startswith(BT) and text.endswith(BT) and "\n" not in text:
+        text = text[1:-1].strip()
+    return text
+
+
+def _parse_issue_form(body: str) -> dict[str, Any]:
+    """Parse the standard Markdown a GitHub Issue Form renders: '### Field' blocks."""
+    fields: dict[str, str] = {}
+    heading: str | None = None
+    buffer: list[str] = []
+    for line in body.splitlines():
+        if line.startswith("### "):
+            if heading is not None:
+                fields[heading] = "\n".join(buffer).strip()
+            heading = line[4:].strip()
+            buffer = []
+            continue
+        if heading is not None:
+            buffer.append(line)
+    if heading is not None:
+        fields[heading] = "\n".join(buffer).strip()
+
+    metadata: dict[str, Any] = {}
+    for heading_name, raw_value in fields.items():
+        key = ISSUE_FORM_HEADINGS.get(heading_name.casefold().strip())
+        if key is None:
+            continue
+        value = _clean_form_value(raw_value)
+        if not value:
+            continue
+        if key == "dependencies":
+            items = [item.strip(" -*") for item in value.splitlines() if item.strip(" -*")]
+            metadata[key] = [item for item in items if item]
+        else:
+            metadata[key] = value
+    return metadata
+
+
 def parse_issue_metadata(body: str) -> dict[str, Any]:
-    """Extract and validate the metadata block of a task issue."""
+    """Extract and validate task metadata from an issue body.
+
+    Supports both transports described by the protocol:
+
+    * the machine-readable `<!-- rosettalean:meta -->` YAML block, and
+    * the standard GitHub Issue Form Markdown (`### Field` followed by the value),
+      so humans creating an issue through the web template produce a task the
+      worker can pick up (red-team P1-06).
+    """
     start = body.find(META_START)
-    if start < 0:
-        raise IssueMetadataError("issue body has no rosettalean:meta block")
-    inner_start = body.find("\n", start)
-    end = body.find(META_END, inner_start if inner_start >= 0 else start)
-    if inner_start < 0 or end < 0:
-        raise IssueMetadataError("issue metadata block is not terminated")
-    raw = body[inner_start:end]
-    try:
-        parsed = parse_yaml(raw)
-    except Exception as exc:  # noqa: BLE001 - YAML errors are user input
-        raise IssueMetadataError(f"issue metadata is not valid YAML: {exc}") from exc
-    if not isinstance(parsed, dict):
-        raise IssueMetadataError("issue metadata must be a YAML mapping")
-    errors = validate_schema(parsed, issue_schema())
+    if start >= 0:
+        inner_start = body.find("\n", start)
+        end = body.find(META_END, inner_start if inner_start >= 0 else start)
+        if inner_start < 0 or end < 0:
+            raise IssueMetadataError("issue metadata block is not terminated")
+        raw = body[inner_start:end]
+        try:
+            parsed = parse_yaml(raw)
+        except Exception as exc:  # noqa: BLE001 - YAML errors are user input
+            raise IssueMetadataError(f"issue metadata is not valid YAML: {exc}") from exc
+        if not isinstance(parsed, dict):
+            raise IssueMetadataError("issue metadata must be a YAML mapping")
+        metadata = {str(key): value for key, value in parsed.items()}
+    else:
+        metadata = _parse_issue_form(body)
+        if not metadata:
+            raise IssueMetadataError(
+                "issue body has neither a rosettalean:meta block nor a GitHub Issue Form layout"
+            )
+    errors = validate_schema(metadata, issue_schema())
     if errors:
         raise IssueMetadataError("issue metadata failed validation: " + "; ".join(errors))
-    return {str(key): value for key, value in parsed.items()}
+    return metadata
 
 
 def infer_lean_name(lean_source: str) -> str | None:
@@ -178,6 +257,9 @@ class WorkerRunner:
         self.comment_on_failure = (
             config.worker.comment_on_failure if comment_on_failure is None else comment_on_failure
         )
+        self.fork_poll_attempts = 10
+        self.fork_poll_interval_seconds = 2.0
+        self.publish_strategy = "auto"
 
     # -- lazy dependencies -------------------------------------------------
     @property
@@ -228,13 +310,15 @@ class WorkerRunner:
             self._pipeline = self._build_pipeline()
         return self._pipeline
 
-    def _resolve_verifier_compiler(self) -> Any | None:
+    def _resolve_verifier_compiler(self, manifest: Manifest | None = None) -> Any | None:
         if self._verifier_compiler is not None:
             return self._verifier_compiler
         try:
             from rosettalean_verifier.sandbox import select_compiler
 
-            self._verifier_compiler = select_compiler(prefer=self.config.worker.verifier_backend)
+            self._verifier_compiler = select_compiler(
+                prefer=self.config.worker.verifier_backend, manifest=manifest
+            )
         except Exception:  # noqa: BLE001 - absence of a local toolchain is a reportable condition
             self._verifier_compiler = None
         return self._verifier_compiler
@@ -403,7 +487,7 @@ class WorkerRunner:
         trajectory_path.parent.mkdir(parents=True, exist_ok=True)
 
         pipeline = self.pipeline
-        verifier_compiler = self._resolve_verifier_compiler()
+        verifier_compiler = self._resolve_verifier_compiler(manifest)
         candidate_compiler = self._compiler
         if candidate_compiler is None and verifier_compiler is not None:
             candidate_compiler = RepoCompiler(repo.path, verifier_compiler)
@@ -629,30 +713,36 @@ class WorkerRunner:
         owner = self.config.repository.owner
         name = self.config.repository.name
         fork_owner = self.config.github.fork_owner or login
-        try:
-            self.client.create_fork(owner, name)
-        except GitHubError as exc:
-            if exc.status not in (422,):
-                raise
+        self._ensure_fork(fork_owner)
         base_sha = self.client.get_branch_sha(owner, name, base_branch)
-        try:
-            self.client.create_branch(fork_owner, name, branch, base_sha)
-        except GitHubError as exc:
-            if exc.status not in (422,):
-                raise
-        for path in files:
-            content = (repo.path / path).read_text(encoding="utf-8")
-            existing = self.client.get_file(fork_owner, name, path, ref=base_branch)
-            self.client.put_file(
-                fork_owner,
-                name,
-                path,
-                content,
-                f"rosettalean: update {path} for {theorem_id}",
-                branch,
-                sha=existing.sha if existing else None,
-                author_name=self._identity_name(login),
-                author_email=self._identity_email(login),
+
+        pushed_with_git_data = False
+        if self.publish_strategy in ("auto", "git-data"):
+            try:
+                self._publish_git_data(
+                    fork_owner=fork_owner,
+                    name=name,
+                    branch=branch,
+                    base_sha=base_sha,
+                    repo=repo,
+                    files=files,
+                    message=f"rosettalean: prove {theorem_id} (worker {login})",
+                    login=login,
+                )
+                pushed_with_git_data = True
+            except GitHubError:
+                pushed_with_git_data = False
+        if not pushed_with_git_data:
+            self._publish_contents(
+                fork_owner=fork_owner,
+                name=name,
+                base_branch=base_branch,
+                branch=branch,
+                base_sha=base_sha,
+                repo=repo,
+                files=files,
+                theorem_id=theorem_id,
+                login=login,
             )
         trajectory_summary = summarize_trajectory(trajectory_path)
         preview = render_pr_preview(head=attribution, head_dag=dag)
@@ -694,6 +784,112 @@ class WorkerRunner:
             f"Formalisation verified and PR opened: {trajectory_summary.sha256}",
         )
         return pr_number
+
+
+    def _ensure_fork(self, fork_owner: str) -> None:
+        """Create the fork and wait for GitHub's asynchronous fork job.
+
+        The fork endpoint answers 202 before the repository exists, so the old code
+        could race it and fail on the first API call against the fork. We poll the
+        fork repository until it is readable (P2).
+        """
+        owner = self.config.repository.owner
+        name = self.config.repository.name
+        try:
+            self.client.create_fork(owner, name)
+        except GitHubError as exc:
+            if exc.status not in (422, 403, 409):
+                raise
+        last_error: GitHubError | None = None
+        for _ in range(max(1, int(self.fork_poll_attempts))):
+            try:
+                self.client.get_repository(fork_owner, name)
+                return
+            except GitHubError as exc:
+                last_error = exc
+                self._sleep(self.fork_poll_interval_seconds)
+        raise GitHubError(f"fork {fork_owner}/{name} did not become available: {last_error}")
+
+    def _publish_git_data(
+        self,
+        *,
+        fork_owner: str,
+        name: str,
+        branch: str,
+        base_sha: str,
+        repo: GitRepo,
+        files: list[str],
+        message: str,
+        login: str,
+    ) -> None:
+        """Publish all files as one commit through the Git Data API.
+
+        Contents-API publishing writes one commit per file, which makes review and
+        reverts noisy; the Git Data API builds blobs -> tree -> commit in one
+        operation (P2: "single commit PR").
+        """
+        base_commit = self.client.get_git_commit(fork_owner, name, base_sha)
+        tree_info = base_commit.get("tree") or {}
+        base_tree = str(tree_info.get("sha") or "")
+        entries = []
+        for path in files:
+            content = (repo.path / path).read_text(encoding="utf-8")
+            blob_sha = self.client.create_git_blob(fork_owner, name, content)
+            entries.append({"path": path, "mode": "100644", "type": "blob", "sha": blob_sha})
+        tree_sha = self.client.create_git_tree(fork_owner, name, entries, base_tree=base_tree or None)
+        commit = self.client.create_git_commit(
+            fork_owner,
+            name,
+            message,
+            tree_sha,
+            [base_sha],
+            author_name=self._identity_name(login),
+            author_email=self._identity_email(login),
+        )
+        commit_sha = str(commit.get("sha", ""))
+        if not commit_sha:
+            raise GitHubError("git commit creation returned no sha")
+        ref = f"refs/heads/{branch}"
+        try:
+            self.client.create_git_ref(fork_owner, name, ref, commit_sha)
+        except GitHubError as exc:
+            if exc.status not in (422,):
+                raise
+            self.client.update_git_ref(fork_owner, name, ref, commit_sha, force=True)
+
+    def _publish_contents(
+        self,
+        *,
+        fork_owner: str,
+        name: str,
+        base_branch: str,
+        branch: str,
+        base_sha: str,
+        repo: GitRepo,
+        files: list[str],
+        theorem_id: str,
+        login: str,
+    ) -> None:
+        """Fallback publishing: one Contents-API commit per file."""
+        try:
+            self.client.create_branch(fork_owner, name, branch, base_sha)
+        except GitHubError as exc:
+            if exc.status not in (422,):
+                raise
+        for path in files:
+            content = (repo.path / path).read_text(encoding="utf-8")
+            existing = self.client.get_file(fork_owner, name, path, ref=base_branch)
+            self.client.put_file(
+                fork_owner,
+                name,
+                path,
+                content,
+                f"rosettalean: update {path} for {theorem_id}",
+                branch,
+                sha=existing.sha if existing else None,
+                author_name=self._identity_name(login),
+                author_email=self._identity_email(login),
+            )
 
 
 __all__ = [

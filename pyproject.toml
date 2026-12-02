@@ -28,6 +28,7 @@ dev = ["pytest>=8.0"]
 
 [project.scripts]
 rosettalean-verify = "rosettalean_verifier.cli:main"
+rosettalean = "rosettalean_worker.cli:main"
 rosettalean-cli = "rosettalean_worker.cli:main"
 rosettalean-translate = "rosettalean_translator.cli:main"
 rosettalean-meta = "rosettalean_meta.cli:main"

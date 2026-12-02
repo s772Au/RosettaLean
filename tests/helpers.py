@@ -18,8 +18,8 @@ name = "{project}"
 joint_attribution = "{joint}"
 
 [lean]
-toolchain = "leanprover/lean4:v4.19.0"
-mathlib_revision = "v4.19.0"
+toolchain = "leanprover/lean4:v4.36.0"
+mathlib_revision = "v4.36.0"
 
 [paths]
 theorems_root = "theorems"
@@ -37,6 +37,16 @@ protected_files = [
   "lean-toolchain",
   "rosettalean.toml",
 ]
+
+[claims]
+ttl_hours = {claim_timeout}
+max_active_claims_per_user = 3
+
+[rsi]
+min_compression_gain = 0.15
+require_cross_branch_bridge = {cross_branch}
+max_human_anchor_distance = 2
+trivial_identity_policy = "fold"
 
 [verifier]
 compile_timeout_seconds = 120
@@ -56,10 +66,15 @@ def manifest_text(
     joint: str = "The OpenPolymath Collaboration",
     claim_timeout: float = 2.0,
     maintainers: Iterable[str] = (),
+    cross_branch: bool = False,
 ) -> str:
     joined = ", ".join(json.dumps(name) for name in maintainers)
     return MANIFEST_TEMPLATE.format(
-        project=project, joint=joint, claim_timeout=claim_timeout, maintainers=joined
+        project=project,
+        joint=joint,
+        claim_timeout=claim_timeout,
+        maintainers=joined,
+        cross_branch="true" if cross_branch else "false",
     )
 
 
@@ -68,7 +83,7 @@ def write_repo(
     files: dict[str, str],
     *,
     manifest: str | None = None,
-    toolchain: str = "leanprover/lean4:v4.19.0",
+    toolchain: str = "leanprover/lean4:v4.36.0",
 ) -> Path:
     """Create a synthetic downstream repository checkout."""
     root.mkdir(parents=True, exist_ok=True)

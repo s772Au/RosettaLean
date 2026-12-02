@@ -349,3 +349,74 @@ def test_contributor_tie_order(tmp_path) -> None:
         )
     }
     assert "contributors_tie_order" in rules
+
+
+def _service_source() -> str:
+    return (
+        "import Mathlib.Data.Nat.Prime.Infinite\n"
+        "namespace OpenPolymath.NumberTheory\n"
+        "theorem exists_prime_gt (n : Nat) : ∃ p, n < p ∧ p.Prime := by\n"
+        "  sorry\n"
+        "end OpenPolymath.NumberTheory\n"
+    )
+
+
+def _service_doc(status: str = "open_sorry") -> str:
+    return (
+        "---\n"
+        "schema_version: 1\n"
+        "id: openpolymath.number_theory.exists_prime_gt\n"
+        "lean_file: theorems/number_theory/primes.lean\n"
+        f"status: {status}\n"
+        'source_ref: "Euclid, Elements IX.20"\n'
+        "dependencies: []\n"
+        "contributors:\n"
+        '  - name: "Ada"\n'
+        "    score: 1.0\n"
+        'joint_attribution: "The OpenPolymath Collaboration"\n'
+        'trajectory_hash: ""\n'
+        "---\n\n# Placeholder\n"
+    )
+
+
+@pytest.mark.parametrize("status", ["open_sorry", "verified"])
+def test_open_sorry_pair_allows_sorry_but_verified_does_not(repo_root, status) -> None:
+    manifest = Manifest.load(repo_root / "spec" / "rosettalean.example.toml")
+    violations = check_document(
+        doc_path="theorems/number_theory/primes.md",
+        text=_service_doc(status),
+        lean_source=_service_source(),
+        manifest=manifest,
+    )
+    sorry_rule = [violation.rule for violation in violations if violation.rule == "sorry"]
+    if status == "open_sorry":
+        assert sorry_rule == []
+    else:
+        assert sorry_rule == ["sorry"]
+        assert any(violation.rule == "status_contradiction" for violation in violations)
+
+
+def test_registration_files_may_be_modified_without_being_paired(repo_root, tmp_path) -> None:
+    manifest = Manifest.load(repo_root / "spec" / "rosettalean.example.toml")
+    diff = (
+        "diff --git a/theorems.lean b/theorems.lean\n"
+        "--- a/theorems.lean\n"
+        "+++ b/theorems.lean\n"
+        "@@ -1 +1,2 @@\n"
+        " import OpenPolymath.NumberTheory\n"
+        "+import OpenPolymath.Algebra\n"
+        "diff --git a/OpenPolymath.lean b/OpenPolymath.lean\n"
+        "--- a/OpenPolymath.lean\n"
+        "+++ b/OpenPolymath.lean\n"
+        "@@ -1 +1 @@\n"
+        "-import OpenPolymath.NumberTheory\n"
+        "+import OpenPolymath.NumberTheory.Basic\n"
+    )
+    patches = parse_diff(diff)
+    report = check_pr(
+        patches,
+        loader=lambda path: "import OpenPolymath.Algebra\n",
+        manifest=manifest,
+        base_loader=lambda path: "import OpenPolymath.NumberTheory\n",
+    )
+    assert [violation.rule for violation in report.violations] == []

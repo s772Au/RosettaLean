@@ -32,9 +32,37 @@ def test_raw_and_interpolated_strings() -> None:
     source = 'def a := r#"raw "quoted" text"#\ndef b := s!"value {1 + 1}"\n'
     tokens = tokenize(source)
     strings = [token for token in tokens if token.kind == "str"]
-    assert len(strings) == 2
+    assert len(strings) >= 2
     assert strings[0].value == 'r#"raw "quoted" text"#'
     assert strings[1].value.startswith('s!"')
+    # interpolation bodies are tokenized as code, not swallowed by the literal
+    assert any(token.kind == "num" and token.value == "1" for token in tokens)
+
+
+def test_interpolated_string_expression_is_tokenized() -> None:
+    source = 'def msg : String := s!"bad: {sorryAx Nat true}"\n'
+    tokens = tokenize(source)
+    identifiers = [token.value for token in tokens if token.kind == "ident"]
+    assert "sorryAx" in identifiers
+    assert "Nat" in identifiers
+    assert all("sorryAx" not in token.value for token in tokens if token.kind == "str")
+
+
+def test_interpolation_survives_nested_braces_and_strings() -> None:
+    source = 'def s := s!"{ if a then "{b}" else "}" } tail"\n'
+    tokens = tokenize(source)
+    assert any(token.kind == "ident" and token.value == "if" for token in tokens)
+    assert tokens[-1].kind == "eof"
+
+
+def test_identifier_normalization_strips_obfuscation() -> None:
+    from rosettalean_verifier.tokenize import normalize_identifier
+
+    assert normalize_identifier("«sorryAx»") == "sorryAx"
+    assert normalize_identifier("_root_.sorryAx") == "sorryAx"
+    assert normalize_identifier("Nat.«sorryAx»") == "Nat.sorryAx"
+    assert normalize_identifier("_root_.IO.Process.spawn") == "IO.Process.spawn"
+    assert normalize_identifier("plain_name") == "plain_name"
 
 
 def test_dotted_qualified_names_are_single_identifiers() -> None:

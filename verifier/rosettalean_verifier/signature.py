@@ -13,8 +13,10 @@ from __future__ import annotations
 import hashlib
 from dataclasses import dataclass
 
+import json
+
 from .rules import Violation
-from .tokenize import Token, code_tokens, tokenize
+from .tokenize import Token, code_tokens, normalize_identifier, tokenize
 
 OPEN_BRACKETS = {"(", "[", "{", "⦃", "⟨"}
 CLOSE_BRACKETS = {")", "]", "}", "⦄", "⟩"}
@@ -112,10 +114,17 @@ _SNAPSHOT_KINDS = {"theorem", "lemma"}
 
 
 def _declaration_end(tokens: list[Token], start: int) -> tuple[int, bool]:
-    """Return (index of last signature token, body_started) for a declaration."""
+    """Return (index of last signature token, body_started) for a declaration.
+
+    The single hard part is distinguishing a *pattern-matching* `|` from the
+    declaration terminator `|`. A theorem can state `match x with | ...` directly
+    at depth zero, and treating that `|` as the end of the signature would freeze
+    an empty signature and let an attacker rewrite the statement behind it. Once
+    a depth-zero `match` has been seen, `|` is therefore part of the statement.
+    """
     depth = 0
     body_started = False
-    last_sig = start
+    in_match = False
     idx = start
     while idx < len(tokens):
         tok = tokens[idx]
@@ -125,15 +134,19 @@ def _declaration_end(tokens: list[Token], start: int) -> tuple[int, bool]:
             elif tok.value in CLOSE_BRACKETS:
                 depth = max(0, depth - 1)
             elif depth == 0 and tok.value in SIGNATURE_TERMINATORS:
+                if tok.value == "|" and in_match:
+                    idx += 1
+                    continue
                 return idx, True
         elif tok.kind == "ident" and depth == 0:
-            if tok.value in SIGNATURE_TERMINATOR_IDENTS:
+            if tok.value == "match":
+                in_match = True
+            elif tok.value in SIGNATURE_TERMINATOR_IDENTS:
                 return idx, True
-            if idx > start and tok.value in DECL_STARTERS:
+            elif idx > start and tok.value in DECL_STARTERS:
                 return idx - 1, False
         elif tok.kind == "cmd":
             return idx - 1, body_started
-        last_sig = idx
         idx += 1
     return len(tokens) - 1, body_started
 
@@ -177,8 +190,8 @@ def parse_declarations(source: str, *, include_defs: bool = False) -> list[Decla
         if tok.kind == "ident" and tok.value == "namespace":
             name_idx = i + 1
             if name_idx < len(tokens) and tokens[name_idx].kind == "ident":
-                scope_stack.append((tokens[name_idx].value, True))
-                namespaces.append(tokens[name_idx].value)
+                scope_stack.append((normalize_identifier(tokens[name_idx].value), True))
+                namespaces.append(normalize_identifier(tokens[name_idx].value))
                 i = name_idx + 1
                 continue
             scope_stack.append(("", True))
@@ -211,12 +224,15 @@ def parse_declarations(source: str, *, include_defs: bool = False) -> list[Decla
                 body_end = _body_end(tokens, sig_end + 1)
             # The terminator (':=', '|', 'where', ...) marks the start of the body
             # and is therefore not part of the pinned signature.
-            sig_tokens = tuple(t.value for t in tokens[name_idx : sig_end if body_started else sig_end + 1])
+            sig_tokens = tuple(
+                normalize_identifier(t.value) if t.kind == "ident" else t.value
+                for t in tokens[name_idx : sig_end if body_started else sig_end + 1]
+            )
             last_tok = tokens[body_end]
             decls.append(
                 Declaration(
                     kind=tok.value,
-                    name=_qualified(namespaces, name_tok.value),
+                    name=_qualified(namespaces, normalize_identifier(name_tok.value)),
                     line=tok.line,
                     end_line=last_tok.line,
                     signature_tokens=sig_tokens,
@@ -300,6 +316,54 @@ def compare_signatures(
                 )
             )
     return violations
+
+
+# ---------------------------------------------------------------------------
+# Kernel-level type audit
+# ---------------------------------------------------------------------------
+
+_KERNEL_META_KEYS = frozenset({"pos", "source", "binderName", "hash", "origin"})
+
+
+def _canonical_type_node(node):
+    """Strip irrelevant metadata from a serialized elaborated type tree."""
+    if isinstance(node, dict):
+        return {
+            key: _canonical_type_node(value)
+            for key, value in sorted(node.items())
+            if key not in _KERNEL_META_KEYS
+        }
+    if isinstance(node, list):
+        return [_canonical_type_node(item) for item in node]
+    return node
+
+
+def canonical_type(node) -> dict:
+    """Return the canonical, metadata-free representation of an elaborated type."""
+    value = _canonical_type_node(node)
+    return value if isinstance(value, dict) else {"value": value}
+
+
+def kernel_type_digest(node) -> str:
+    payload = json.dumps(canonical_type(node), sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def compare_kernel_types(base: dict | None, head: dict | None) -> bool:
+    """Semantic comparison of two `ConstantInfo.type` serialisations.
+
+    Binder names, source positions and metadata annotations are ignored; const
+    names, universe levels, binder info and application structure are compared.
+    Returns False when either side is missing, so callers fail closed.
+    """
+    if not base or not head:
+        return False
+    return kernel_type_digest(base) == kernel_type_digest(head)
+
+
+def compare_declarations(base_type: dict | None, head_type: dict | None) -> bool:
+    """Alias used by the admission kernel stage for elaborated type comparisons."""
+    return compare_kernel_types(base_type, head_type)
 
 
 def statement_digest(source: str) -> str:

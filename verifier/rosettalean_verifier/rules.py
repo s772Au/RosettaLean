@@ -11,7 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Iterable, Literal
 
-from .tokenize import Token
+from .tokenize import Token, normalize_identifier
 
 Severity = Literal["error", "warning"]
 
@@ -32,19 +32,29 @@ class Rule:
         if token.kind not in ("ident", "cmd"):
             return False
         value = token.value
+        # Lean obfuscation layers are stripped before matching: «sorryAx»,
+        # _root_.sorryAx and Nat.«sorryAx» must all be seen as sorryAx.
+        normalized = normalize_identifier(value)
+        obfuscated = normalized != value
         if self.matcher == "ident_exact":
-            return token.kind == "ident" and any(value == p for p in self.patterns)
+            if token.kind != "ident":
+                return False
+            if any(normalized == p for p in self.patterns):
+                return True
+            # Only obfuscated spellings get suffix matching, so an ordinary
+            # field projection such as x.sorry is not mistaken for a keyword.
+            if obfuscated:
+                return any(normalized.split(".")[-1] == p for p in self.patterns)
+            return False
         if self.matcher == "ident_prefix":
-            # A namespace prefix such as 'IO.' matches 'IO.x' and the bare
-            # namespace 'IO' (which still exposes the IO monad in a proof file).
             for p in self.patterns:
-                if value == p or value.startswith(p + "."):
+                if normalized == p or normalized.startswith(p + "."):
                     return True
             return False
         if self.matcher == "cmd_exact":
             return token.kind == "cmd" and any(value == p for p in self.patterns)
         if self.matcher == "decl_keyword":
-            return token.kind == "ident" and any(value == p for p in self.patterns)
+            return token.kind == "ident" and any(normalized == p for p in self.patterns)
         raise ValueError(f"unknown matcher {self.matcher!r}")
 
 
@@ -130,6 +140,22 @@ def _reliability_rules() -> tuple[Rule, ...]:
             matcher="ident_exact",
             patterns=("unsafeCast",),
         ),
+        Rule(
+            id="admit",
+            category="reliability",
+            message="placeholder term 'admit' found; the goal is not proved",
+            remediation="Replace the placeholder with a complete proof.",
+            matcher="ident_exact",
+            patterns=("admit",),
+        ),
+        Rule(
+            id="builtin_initialize",
+            category="code_execution",
+            message="'builtin_initialize' registers compile-time code in the builtin environment",
+            remediation="Builtin initializers belong to tooling, never to the theorems tree.",
+            matcher="decl_keyword",
+            patterns=("builtin_initialize",),
+        ),
     )
 
 
@@ -194,7 +220,52 @@ def _code_execution_rules() -> tuple[Rule, ...]:
     )
 
 
-DEFAULT_RULES: tuple[Rule, ...] = _reliability_rules() + _code_execution_rules()
+def _declaration_injection_rules() -> tuple[Rule, ...]:
+    """Constructs that can shadow or rewrite the meaning of base syntax/types.
+
+    A theorem module must not define notation, parsers or variables that change
+    how existing names elaborate: attribution and statement pinning assume the
+    file is a plain sequence of declarations.
+    """
+    return (
+        Rule(
+            id="notation_injection",
+            category="declaration_hazard",
+            message="custom notation can shadow base names and change elaboration",
+            remediation="Remove notation declarations from the theorem corpus.",
+            matcher="decl_keyword",
+            patterns=("notation", "infix", "infixl", "infixr", "prefix", "postfix"),
+        ),
+        Rule(
+            id="include_injection",
+            category="declaration_hazard",
+            message="'include' injects implicit variables from the surrounding scope",
+            remediation="Bind variables explicitly in the declaration instead.",
+            matcher="decl_keyword",
+            patterns=("include",),
+        ),
+        Rule(
+            id="variable_injection",
+            category="declaration_hazard",
+            message="'variable' declarations can inject or shadow names used by the goal",
+            remediation="Use explicit binders so the statement is self-contained.",
+            matcher="decl_keyword",
+            patterns=("variable", "variables"),
+        ),
+        Rule(
+            id="attribute_command",
+            category="declaration_hazard",
+            message="global 'attribute' command mutates declarations or their compilation",
+            remediation="Attributes may only be attached inline to the declaration that needs them.",
+            matcher="decl_keyword",
+            patterns=("attribute",),
+        ),
+    )
+
+
+DEFAULT_RULES: tuple[Rule, ...] = (
+    _reliability_rules() + _code_execution_rules() + _declaration_injection_rules()
+)
 
 # Categories used by reporting and by the CLI's `--category` filter.
 CATEGORIES = ("reliability", "code_execution", "path_policy", "conformance", "pinning")
@@ -207,6 +278,9 @@ class RuleSet:
     rules: tuple[Rule, ...] = DEFAULT_RULES
     extra_forbidden_identifiers: tuple[str, ...] = ()
     extra_forbidden_namespaces: tuple[str, ...] = ()
+    extra_forbidden_attributes: tuple[str, ...] = ()
+    extra_forbidden_import_prefixes: tuple[str, ...] = ()
+    extra_shadowed_names: tuple[str, ...] = ()
     disabled_rule_ids: tuple[str, ...] = field(default_factory=tuple)
 
     def __post_init__(self) -> None:
@@ -239,6 +313,15 @@ class RuleSet:
         disabled = set(self.disabled_rule_ids)
         return tuple(r for r in self.rules if r.id not in disabled)
 
+    def attribute_blocklist(self) -> frozenset[str]:
+        return frozenset(FORBIDDEN_ATTRIBUTES) | frozenset(self.extra_forbidden_attributes)
+
+    def import_blocklist(self) -> tuple[str, ...]:
+        return tuple(FORBIDDEN_IMPORT_PREFIXES) + tuple(self.extra_forbidden_import_prefixes)
+
+    def shadow_blocklist(self) -> frozenset[str]:
+        return frozenset(SHADOWED_BASE_NAMES) | frozenset(self.extra_shadowed_names)
+
     def evaluate(self, tokens: Iterable[Token]) -> list[tuple[Rule, Token]]:
         hits: list[tuple[Rule, Token]] = []
         rules = self.active_rules()
@@ -249,6 +332,164 @@ class RuleSet:
                 if rule.matches(token):
                     hits.append((rule, token))
         return hits
+
+
+FORBIDDEN_ATTRIBUTES = frozenset(
+    {
+        "command_elab",
+        "term_elab",
+        "tactic",
+        "init",
+        "macro",
+        "elab",
+        "implemented_by",
+        "extern",
+        "csimp",
+    }
+)
+
+# Importing the metaprogramming layers turns a theorem file into a host-language
+# program; the whole point of the sandbox is that these are not needed.
+FORBIDDEN_IMPORT_PREFIXES = ("Lean", "Init.System", "Lake")
+
+# Core names that a theorem file must never shadow: a local 'def Nat := ...' can
+# silently change what every type annotation in the file means.
+SHADOWED_BASE_NAMES = frozenset(
+    """
+    Nat Int Bool Char String List Option Array Prop Type Sort Quot Eq And Or Not
+    True False HEq Subtype Sigma Fin Float UInt8 UInt16 UInt32 UInt64 USize
+    """.split()
+)
+
+SHADOW_DECLARATION_KEYWORDS = frozenset(
+    {"theorem", "lemma", "def", "abbrev", "inductive", "structure", "class", "instance", "opaque", "axiom"}
+)
+
+
+@dataclass(frozen=True)
+class Hazard:
+    """A structural hazard detected on the token stream (import/attribute/shadow)."""
+
+    rule: str
+    category: str
+    message: str
+    remediation: str
+    token: Token
+
+
+def _attribute_regions(tokens: list[Token]) -> list[list[Token]]:
+    """Extract the token lists inside @[...] and attribute [...] regions."""
+    regions: list[list[Token]] = []
+    index = 0
+    length = len(tokens)
+    while index < length:
+        token = tokens[index]
+        starts_region = (
+            token.kind == "sym"
+            and token.value == "@"
+            and index + 1 < length
+            and tokens[index + 1].kind == "sym"
+            and tokens[index + 1].value == "["
+        )
+        if not starts_region and token.kind == "ident" and normalize_identifier(token.value) == "attribute":
+            starts_region = (
+                index + 1 < length
+                and tokens[index + 1].kind == "sym"
+                and tokens[index + 1].value == "["
+            )
+        if not starts_region:
+            index += 1
+            continue
+        bracket_start = index + 1
+        depth = 0
+        collected: list[Token] = []
+        cursor = bracket_start
+        while cursor < length:
+            current = tokens[cursor]
+            if current.kind == "sym":
+                if current.value in ("[", "(", "{"):
+                    depth += 1
+                elif current.value in ("]", ")", "}"):
+                    depth -= 1
+                    if depth == 0:
+                        break
+            elif current.kind == "ident" and depth >= 1:
+                collected.append(current)
+            cursor += 1
+        regions.append(collected)
+        index = cursor + 1
+    return regions
+
+
+def structural_hazards(
+    tokens: list[Token],
+    *,
+    forbidden_attributes: frozenset[str] | set[str] | None = None,
+    forbidden_import_prefixes: tuple[str, ...] | None = None,
+    shadowed_names: frozenset[str] | set[str] | None = None,
+) -> list[Hazard]:
+    """Detect import/attribute/shadow hazards that need more than one token."""
+    attributes = frozenset(forbidden_attributes or FORBIDDEN_ATTRIBUTES)
+    imports = tuple(forbidden_import_prefixes or FORBIDDEN_IMPORT_PREFIXES)
+    shadows = frozenset(shadowed_names or SHADOWED_BASE_NAMES)
+    hazards: list[Hazard] = []
+
+    for region in _attribute_regions(tokens):
+        for token in region:
+            normalized = normalize_identifier(token.value)
+            short = normalized.split(".")[-1]
+            if short in attributes:
+                hazards.append(
+                    Hazard(
+                        rule="attribute_extension",
+                        category="code_execution",
+                        message=f"forbidden attribute '@[{short}]' registers compile-time behaviour",
+                        remediation="Elaborators, tactics, macros, externs and csimp attributes are tooling, not mathematics.",
+                        token=token,
+                    )
+                )
+
+    index = 0
+    length = len(tokens)
+    while index < length:
+        token = tokens[index]
+        if token.kind == "ident" and normalize_identifier(token.value) == "import":
+            cursor = index + 1
+            while cursor < length and tokens[cursor].kind == "ident":
+                imported = normalize_identifier(tokens[cursor].value)
+                if any(imported == prefix or imported.startswith(prefix + ".") for prefix in imports):
+                    hazards.append(
+                        Hazard(
+                            rule="forbidden_import",
+                            category="code_execution",
+                            message=f"forbidden import {imported!r}: theorem files must not import the metaprogramming layers",
+                            remediation="Proofs only need Mathlib mathematics imports; remove Lean/Init.System/Lake imports.",
+                            token=tokens[cursor],
+                        )
+                    )
+                cursor += 1
+            index = cursor
+            continue
+        index += 1
+
+    for position, token in enumerate(tokens[:-1]):
+        if token.kind != "ident" or normalize_identifier(token.value) not in SHADOW_DECLARATION_KEYWORDS:
+            continue
+        name_token = tokens[position + 1]
+        if name_token.kind != "ident":
+            continue
+        short = normalize_identifier(name_token.value).split(".")[-1]
+        if short in shadows:
+            hazards.append(
+                Hazard(
+                    rule="shadowed_base_name",
+                    category="declaration_hazard",
+                    message=f"declaration shadows core name {short!r}",
+                    remediation="Rename the declaration; shadowing core types changes what the statement means.",
+                    token=name_token,
+                )
+            )
+    return hazards
 
 
 @dataclass(frozen=True)

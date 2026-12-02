@@ -15,6 +15,7 @@
   fanout, metrics block) are recomputed by the Python driver via finalize_dag, so
   the file written here uses zeroed placeholders for those fields.
 -/
+import Std
 import RosettaLeanMeta.Basic
 
 open Lean Elab Command
@@ -38,22 +39,27 @@ def depKind (typeConsts valueConsts : List Name) (n : Name) : String :=
 
 /-- Unique dependency names from the type and value constants. -/
 def depNames (typeConsts valueConsts : List Name) : List Name :=
-  (typeConsts ++ valueConsts).foldl
-    (fun acc n => if acc.any fun x => x == n then acc else n :: acc) []
+  let rec go (xs : List Name) (seen : Std.HashSet Name) (acc : List Name) : List Name :=
+    match xs with
+    | [] => acc.reverse
+    | n :: rest =>
+      if seen.contains n then go rest seen acc
+      else go rest (seen.insert n) (n :: acc)
+  go (typeConsts ++ valueConsts) ({}) []
 
 /-- Breadth-first collection of the dependency closure around a declaration. -/
 partial def collectNodes (env : Environment) (locals : List Name)
-    (queue : List Name) (seen : List Name) (acc : List Node) (fuel : Nat) : List Node :=
-  if fuel = 0 then acc else
-    match queue with
-    | [] => acc
-    | n :: rest =>
-      if seen.any fun x => x == n then
-        collectNodes env locals rest seen acc (fuel - 1)
-      else
-        match env.find? n with
-        | none => collectNodes env locals rest (n :: seen) acc (fuel - 1)
-        | some ci =>
+    (queue : List Name) (seen : Std.HashSet Name) (acc : List Node) : List Node :=
+  match queue with
+  | [] => acc
+  | n :: rest =>
+    if seen.contains n then
+      collectNodes env locals rest seen acc
+    else
+      let seen' := seen.insert n
+      match env.find? n with
+      | none => collectNodes env locals rest seen' acc
+      | some ci =>
           let typ := constantType ci
           let typeConsts := exprConsts typ
           let valueConsts := match constantValue? ci with
@@ -70,7 +76,7 @@ partial def collectNodes (env : Environment) (locals : List Name)
               | none => 0,
             deps := depList.map fun d => (d, depKind typeConsts valueConsts d)
           }
-          collectNodes env locals (rest ++ depList) (n :: seen) (node :: acc) (fuel - 1)
+          collectNodes env locals (depList ++ rest) seen' (node :: acc)
 
 /-- Last component of a dotted name. -/
 def lastPart (s : String) : String :=
@@ -164,11 +170,11 @@ def runDagExtraction (decl outPath localsPath : String) : CommandElabM Unit := d
   match env.find? declName with
   | none => throwError "RosettaLean: declaration {decl} not found in the environment"
   | some _ =>
-    let nodes := collectNodes env locals [declName] [] [] 20000
+    let nodes := collectNodes env locals [declName] ({}) []
     let json := dagJson declName nodes
     liftIO (IO.FS.writeFile outPath json)
 
-syntax (name := rosettaleanDagCmd) "#rosettalean_dag" term term term : command
+syntax (name := rosettaleanDagCmd) "#rosettalean_dag" term:max term:max term:max : command
 
 @[command_elab rosettaleanDagCmd]
 def elabRosettaLeanDag : CommandElab := fun stx => do

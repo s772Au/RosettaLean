@@ -63,6 +63,12 @@ class FilePatch:
     binary: bool = False
     old_mode: str | None = None
     new_mode: str | None = None
+    fallback_old: str | None = None
+    fallback_new: str | None = None
+    old_header_seen: bool = False
+    new_header_seen: bool = False
+    symlink: bool = False
+    mode_only: bool = False
 
     @property
     def display_path(self) -> str:
@@ -70,7 +76,11 @@ class FilePatch:
 
     @property
     def touched_paths(self) -> list[str]:
-        return [p for p in (self.old_path, self.new_path) if p]
+        paths: list[str] = []
+        for path in (self.old_path, self.new_path):
+            if path and path not in paths:
+                paths.append(path)
+        return paths
 
     @property
     def added_lines(self) -> list[tuple[int, str]]:
@@ -154,6 +164,50 @@ def _clean_header_path(line: str) -> str | None:
     return _strip_git_prefix(body)
 
 
+def _take_quoted(text: str, start: int) -> tuple[str, int]:
+    """Read a C-quoted path starting at *start* (which must be a quote)."""
+    end = start + 1
+    while end < len(text):
+        if text[end] == "\\":
+            end += 2
+            continue
+        if text[end] == '"':
+            return text[start:end + 1], end + 1
+        end += 1
+    return text[start:], len(text)
+
+
+def _parse_diff_git_paths(line: str) -> tuple[str | None, str | None]:
+    """Extract the fallback a/ b/ paths from a `diff --git` header."""
+    rest = line[len("diff --git"):].strip()
+    if not rest:
+        return None, None
+    raw_paths: list[str] = []
+    if rest.startswith('"'):
+        first, index = _take_quoted(rest, 0)
+        raw_paths.append(first)
+        remainder = rest[index:].lstrip()
+        if remainder.startswith('"'):
+            second, _ = _take_quoted(remainder, 0)
+            raw_paths.append(second)
+        else:
+            if remainder:
+                raw_paths.append(remainder)
+    else:
+        split = rest.find(" b/")
+        if split > 0 and rest.startswith("a/"):
+            raw_paths = [rest[:split], rest[split + 1:]]
+        else:
+            raw_paths = rest.split(" ", 1)
+    cleaned: list[str | None] = []
+    for raw in raw_paths[:2]:
+        candidate = _strip_git_prefix(_unquote_git_path(raw.strip()))
+        cleaned.append(candidate or None)
+    while len(cleaned) < 2:
+        cleaned.append(None)
+    return cleaned[0], cleaned[1]
+
+
 def parse_diff(text: str) -> list[FilePatch]:
     """Parse `git diff` (unified) output into structured file patches."""
     patches: list[FilePatch] = []
@@ -176,6 +230,13 @@ def parse_diff(text: str) -> list[FilePatch]:
         nonlocal current, rename_from, rename_to
         close_hunk()
         if current is not None:
+            # A mode-only or empty-file diff carries no ---/+++ headers. Without
+            # the diff --git fallback, touched_paths would be empty and the
+            # protected-path policy could be bypassed.
+            if not current.old_header_seen and current.old_path is None:
+                current.old_path = current.fallback_old
+            if not current.new_header_seen and current.new_path is None:
+                current.new_path = current.fallback_new
             if rename_from is not None or rename_to is not None:
                 current.old_path = rename_from
                 current.new_path = rename_to
@@ -191,7 +252,14 @@ def parse_diff(text: str) -> list[FilePatch]:
     for line in lines:
         if line.startswith("diff --git"):
             close_file()
-            current = FilePatch(old_path=None, new_path=None, status="modified")
+            fallback_old, fallback_new = _parse_diff_git_paths(line)
+            current = FilePatch(
+                old_path=None,
+                new_path=None,
+                status="modified",
+                fallback_old=fallback_old,
+                fallback_new=fallback_new,
+            )
             continue
 
         if line.startswith("diff --cc") or line.startswith("diff --combined"):
@@ -240,23 +308,37 @@ def parse_diff(text: str) -> list[FilePatch]:
 
         if line.startswith("---"):
             current.old_path = _clean_header_path(line)
+            current.old_header_seen = True
             continue
         if line.startswith("+++"):
             current.new_path = _clean_header_path(line)
+            current.new_header_seen = True
             continue
         if line.startswith("new file mode"):
             current.status = "added"
+            current.new_mode = line[len("new file mode"):].strip()
             current.old_path = None
+            if current.new_mode == "120000":
+                current.symlink = True
             continue
         if line.startswith("deleted file mode"):
             current.status = "deleted"
+            current.old_mode = line[len("deleted file mode"):].strip()
             current.new_path = None
+            if current.old_mode == "120000":
+                current.symlink = True
             continue
         if line.startswith("old mode"):
             current.old_mode = line.split(" ", 2)[-1].strip()
+            current.mode_only = True
+            if current.old_mode == "120000":
+                current.symlink = True
             continue
         if line.startswith("new mode"):
             current.new_mode = line.split(" ", 2)[-1].strip()
+            current.mode_only = True
+            if current.new_mode == "120000":
+                current.symlink = True
             continue
         if line.startswith("rename from"):
             rename_from = _unquote_git_path(line[len("rename from"):].strip())
@@ -264,14 +346,13 @@ def parse_diff(text: str) -> list[FilePatch]:
         if line.startswith("rename to"):
             rename_to = _unquote_git_path(line[len("rename to"):].strip())
             continue
-        if line.startswith("copy from") or line.startswith("copy to"):
-            key, _, value = line.partition(" ")
-            target = _unquote_git_path(value.strip())
-            if key == "copy from":
-                current.old_path = target
-                current.status = "copied"
-            else:
-                current.new_path = target
+        if line.startswith("copy from"):
+            current.old_path = _unquote_git_path(line[len("copy from"):].strip())
+            current.status = "copied"
+            continue
+        if line.startswith("copy to"):
+            current.new_path = _unquote_git_path(line[len("copy to"):].strip())
+            current.status = "copied"
             continue
         if line.startswith("Binary files") or line.startswith("GIT binary patch"):
             current.binary = True
@@ -295,6 +376,31 @@ def _pattern_matches(path: str, pattern: str) -> bool:
     return path_cf.startswith(pattern_cf.rstrip("/") + "/")
 
 
+def symlink_violations(patches: list[FilePatch], *, file_prefix: str = "") -> list[Violation]:
+    """Unconditional rejection: a PR may never add or modify a symbolic link."""
+    violations: list[Violation] = []
+    for patch in patches:
+        if not patch.symlink:
+            continue
+        violations.append(
+            Violation(
+                rule="symlink_path",
+                category="path_policy",
+                severity="error",
+                message="pull request adds or modifies a symbolic link, which is never allowed",
+                remediation=(
+                    "Symbolic links can escape the repository sandbox; replace the link with a "
+                    "regular file or remove it from the pull request."
+                ),
+                file=file_prefix + (patch.new_path or patch.old_path or "<symlink>"),
+                line=0,
+                column=0,
+                snippet=str(patch.new_mode or patch.old_mode or "120000"),
+            )
+        )
+    return violations
+
+
 def protected_file_violations(
     patches: list[FilePatch],
     protected_patterns: list[str],
@@ -304,7 +410,10 @@ def protected_file_violations(
 ) -> list[Violation]:
     """Return violations for protected-path edits and unsafe path shapes."""
     violations: list[Violation] = []
+    violations.extend(symlink_violations(patches, file_prefix=file_prefix))
     for patch in patches:
+        if patch.symlink:
+            continue
         seen_paths: set[str] = set()
         for path in patch.touched_paths:
             norm = _norm(path)

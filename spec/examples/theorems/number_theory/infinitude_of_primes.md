@@ -1,5 +1,5 @@
 ---
-schema_version: "1.0"
+schema_version: 1
 id: openpolymath.number_theory.infinitude_of_primes
 title: "Euclid's theorem: infinitely many primes"
 domain: number_theory

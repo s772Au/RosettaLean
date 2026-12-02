@@ -48,6 +48,11 @@ class MockState:
     next_pull_number: int = 1
     requests: list[tuple[str, str]] = field(default_factory=list)
     auth_failures: int = 0
+    blobs: dict[str, str] = field(default_factory=dict)
+    trees: dict[str, dict[str, Any]] = field(default_factory=dict)
+    commits: dict[str, dict[str, Any]] = field(default_factory=dict)
+    refs: dict[str, str] = field(default_factory=dict)
+    git_data_calls: int = 0
 
     def add_issue(self, *, number: int, title: str, body: str, labels: list[str]) -> dict[str, Any]:
         issue = {
@@ -105,8 +110,12 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
         self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):  # client went away mid-response
+            return
 
     def _read_body(self) -> dict[str, Any]:
         length = int(self.headers.get("Content-Length") or 0)
@@ -167,9 +176,50 @@ class _Handler(BaseHTTPRequestHandler):
                 return
             self._json(405, {"message": "method not allowed"})
             return
-        if head == "git" and len(rest) >= 2 and rest[1] in ("ref", "refs"):
-            self._git(method, rest)
-            return
+        if head == "git" and len(rest) >= 2:
+            if rest[1] in ("ref", "refs"):
+                self._git(method, rest)
+                return
+            if rest[1] == "blobs" and method == "POST":
+                payload = self._read_body()
+                content = str(payload.get("content", ""))
+                blob_sha = "blob-" + str(abs(hash(content)) % 10**12)
+                self.state.blobs[blob_sha] = content
+                self.state.git_data_calls += 1
+                self._json(201, {"sha": blob_sha})
+                return
+            if rest[1] == "trees" and method == "POST":
+                payload = self._read_body()
+                key = json.dumps(payload, sort_keys=True)
+                tree_sha = "tree-" + str(abs(hash(key)) % 10**12)
+                self.state.trees[tree_sha] = payload
+                self.state.git_data_calls += 1
+                self._json(201, {"sha": tree_sha})
+                return
+            if rest[1] == "commits":
+                if method == "GET" and len(rest) >= 3:
+                    sha = rest[2]
+                    if sha in self.state.commits:
+                        self._json(200, self.state.commits[sha])
+                        return
+                    self._json(200, {"sha": sha, "tree": {"sha": "tree-base"}, "parents": []})
+                    return
+                if method == "POST" and len(rest) == 2:
+                    payload = self._read_body()
+                    key = json.dumps(payload, sort_keys=True)
+                    commit_sha = "commit-" + str(abs(hash(key)) % 10**12)
+                    commit = {
+                        "sha": commit_sha,
+                        "message": payload.get("message", ""),
+                        "tree": {"sha": payload.get("tree", "")},
+                        "parents": [{"sha": parent} for parent in payload.get("parents", [])],
+                        "author": payload.get("author", {}),
+                    }
+                    self.state.commits[commit_sha] = commit
+                    self.state.git_data_calls += 1
+                    self._json(201, commit)
+                    return
+            self._json(404, {"message": "unhandled git data route"})
         if head == "contents":
             self._contents(method, rest, query)
             return
@@ -322,7 +372,14 @@ class _Handler(BaseHTTPRequestHandler):
             ref = str(payload.get("ref", ""))
             branch = ref.split("/", 2)[2] if ref.startswith("refs/heads/") else ref
             self.state.branches.setdefault(branch, {})
-            self._json(201, {"ref": ref, "object": {"sha": payload.get("sha", self.state.base_sha)}})
+            self.state.refs[branch] = str(payload.get("sha", self.state.base_sha))
+            self._json(201, {"ref": ref, "object": {"sha": self.state.refs[branch]}})
+            return
+        if len(rest) >= 3 and rest[1] == "refs" and method == "PATCH":
+            payload = self._read_body()
+            branch = "/".join(rest[3:])
+            self.state.refs[branch] = str(payload.get("sha", self.state.base_sha))
+            self._json(200, {"ref": f"refs/heads/{branch}", "object": {"sha": self.state.refs[branch]}})
             return
         self._json(404, {"message": "unhandled git route"})
 
@@ -442,6 +499,15 @@ class MockGitHub:
 def _branch_files(self: MockState, branch: str) -> dict[str, str]:
     merged = dict(self.base_files)
     merged.update(self.branches.get(branch, {}))
+    commit_sha = self.refs.get(branch)
+    if commit_sha and commit_sha in self.commits:
+        tree_sha = str(self.commits[commit_sha].get("tree", {}).get("sha", ""))
+        tree = self.trees.get(tree_sha, {})
+        for entry in tree.get("tree", []):
+            path = str(entry.get("path", ""))
+            blob_sha = str(entry.get("sha", ""))
+            if path and blob_sha in self.blobs:
+                merged[path] = self.blobs[blob_sha]
     return merged
 
 

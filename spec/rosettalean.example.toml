@@ -13,12 +13,13 @@ homepage = "https://github.com/OpenPolymath/openpolymath"
 license = "Apache-2.0"
 
 [lean]
-toolchain = "leanprover/lean4:v4.19.0"
-mathlib_revision = "v4.19.0"
+toolchain = "leanprover/lean4:v4.36.0"
+mathlib_revision = "v4.36.0"
 lakefile = "lakefile.toml"
 
 [paths]
 theorems_root = "theorems"
+registration_files = ["theorems.lean", "OpenPolymath.lean"]
 trajectory_root = "trajectories"
 dag_root = "dag"
 
@@ -38,6 +39,19 @@ protected_files = [
   "rosettalean.toml",
   "scripts/**",
 ]
+
+# v1.0 contract: claim referee settings (ttl_hours defaults to 2 hours,
+# max_active_claims_per_user defaults to 3).
+[claims]
+ttl_hours = 2
+max_active_claims_per_user = 3
+
+# v1.0 contract: refactor/synthesis integrity gates (anti-mediocrity).
+[rsi]
+min_compression_gain = 0.15
+require_cross_branch_bridge = true
+max_human_anchor_distance = 2
+trivial_identity_policy = "fold"
 
 [attribution.weights]
 direct_reference = 0.25

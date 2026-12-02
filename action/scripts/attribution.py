@@ -10,13 +10,18 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sys
+import tempfile
+from pathlib import Path
 
 from rosettalean_meta.attribution import authorship_from_authors, authorship_from_git
 from rosettalean_meta.dag import canonical_dag_hash, merge_dags
 from rosettalean_meta.driver import extract_artifacts
 from rosettalean_meta.report import render_contributor_block, render_pr_preview
+from rosettalean_meta.rsi import RsiError, evaluate_rsi
 from rosettalean_meta.scoring import AttributionConfig, score_dag
+from rosettalean_meta.source_extract import collect_declarations, extract_dag_from_source
 from rosettalean_verifier.diff import parse_diff
 from rosettalean_verifier.frontmatter import parse_frontmatter_text
 from rosettalean_verifier.signature import parse_declarations
@@ -25,6 +30,7 @@ from common import (  # noqa: E402
     REPORT_DIR,
     ROOT,
     annotation,
+    base_loader,
     changed_files,
     emit,
     head_loader,
@@ -56,6 +62,125 @@ def _roots_for_file(path: str, patches, head_source: str) -> list[str]:
         return roots
     theorems = [decl.name for decl in declarations if decl.kind in ("theorem", "lemma")]
     return theorems[:1]
+
+
+def _module_lean_path(module: str | None) -> str | None:
+    """Map a DAG node's module (dot or slash form) to its repository path."""
+    text = str(module or "").replace("\\", "/").strip().strip("/")
+    if not text:
+        return None
+    if text.endswith(".lean"):
+        return text
+    if "/" in text:
+        return text + ".lean"
+    return text.replace(".", "/") + ".lean"
+
+
+def _node_module(node: dict, index: dict) -> str | None:
+    module = node.get("module")
+    if module:
+        return str(module)
+    local = index.get(str(node.get("id")))
+    if local is not None:
+        return str(local.module)
+    return None
+
+
+def _compute_rsi_anchors(dag: dict, manifest, target_files: list[str], index: dict) -> list[str]:
+    """Literature anchors: project ids in *other* paired modules with a source_ref."""
+    anchors: list[str] = []
+    target_lean = {path.replace("\\", "/").strip("/") for path in target_files}
+    for node in dag.get("nodes", []):
+        if node.get("layer") != "project":
+            continue
+        node_id = str(node.get("id"))
+        module = _node_module(node, index)
+        lean_path = _module_lean_path(module)
+        if not lean_path or not lean_path.startswith(manifest.theorems_root + "/"):
+            continue
+        if lean_path in target_lean:
+            continue
+        doc_path = lean_path[: -len(".lean")] + ".md"
+        text = head_loader(doc_path)
+        if not text:
+            continue
+        parsed = parse_frontmatter_text(text)
+        if not parsed.ok:
+            continue
+        source_ref = parsed.mapping.get("source_ref")
+        if isinstance(source_ref, str) and source_ref.strip():
+            anchors.append(node_id)
+    return anchors
+
+
+def _base_dag_for_rsi(manifest, base_sha: str, lean_targets: list[str], head_report: dict):
+    """Return (base_status, base_dag) so the compression gate can be evaluated.
+
+    The gate is only meaningful for a verified base pair; it compares the head
+    DAG against a DAG extracted from the *base* Lean source (git show), never
+    against the head checkout.
+    """
+    if not base_sha or not lean_targets or len(lean_targets) != 1:
+        return None, None
+    lean_path = lean_targets[0]
+    doc_path = lean_path[: -len(".lean")] + ".md"
+    base_doc = base_loader(doc_path)
+    base_status: str | None = None
+    if base_doc:
+        parsed = parse_frontmatter_text(base_doc)
+        if parsed.ok:
+            raw_status = parsed.mapping.get("status")
+            base_status = str(raw_status) if raw_status else None
+    if base_status != "verified":
+        return base_status, None
+    base_source = base_loader(lean_path)
+    if base_source is None:
+        return base_status, None
+    roots = [
+        str(entry["root"])
+        for entry in head_report.get("modules", [])
+        if str(entry.get("file")).replace("\\", "/") == lean_path and entry.get("root")
+    ]
+    if not roots:
+        roots = [
+            declaration.name
+            for declaration in parse_declarations(base_source, include_defs=True)
+            if declaration.kind in ("theorem", "lemma")
+        ][:1]
+    if not roots:
+        head_report["warnings"].append(
+            "RSI compression gate skipped: no base declaration could be resolved"
+        )
+        return base_status, None
+    scratch = Path(tempfile.mkdtemp(prefix="rosettalean-rsi-base-"))
+    try:
+        source_root = ROOT / manifest.theorems_root
+        if source_root.is_dir():
+            shutil.copytree(source_root, scratch / manifest.theorems_root)
+        target = scratch / lean_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(base_source, encoding="utf-8")
+        base_dags: list[dict] = []
+        for root in roots:
+            try:
+                base_dags.append(
+                    extract_dag_from_source(
+                        root=scratch,
+                        lean_file=lean_path,
+                        lean_name=str(root),
+                        theorems_root=manifest.theorems_root,
+                        toolchain=manifest.toolchain,
+                    )
+                )
+            except Exception as exc:  # noqa: BLE001 - a missing base DAG is a skip
+                head_report["warnings"].append(
+                    f"RSI base DAG extraction failed for {root}: {exc}"
+                )
+        if not base_dags:
+            return base_status, None
+        return base_status, base_dags[0] if len(base_dags) == 1 else merge_dags(base_dags)
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
 
 
 def main() -> int:
@@ -157,6 +282,76 @@ def main() -> int:
     block = render_contributor_block(attribution, include_joint=config.include_joint_attribution)
     (REPORT_DIR / "contributor-block.md").write_text(block, encoding="utf-8")
 
+    # RSI integrity gates (red-team P1-08). They run on the final head DAG with
+    # anchors derived from other literature-anchored paired modules, and compare
+    # the compression metric against the base DAG only when the base pair is
+    # verified. An unevaluable compression gate is recorded as skipped, never as
+    # a failure; an actual gate violation fails the attribution stage.
+    try:
+        module_index = collect_declarations(ROOT, theorems_root=manifest.theorems_root)
+    except Exception as exc:  # noqa: BLE001 - anchor discovery must not crash the stage
+        module_index = {}
+        report["warnings"].append(f"RSI anchor index unavailable: {exc}")
+    anchors = _compute_rsi_anchors(dag, manifest, lean_targets, module_index)
+    base_status, base_dag = _base_dag_for_rsi(
+        manifest, os.environ.get("BASE_SHA", "").strip(), lean_targets, report
+    )
+    try:
+        rsi_result = evaluate_rsi(
+            dag,
+            min_compression_gain=manifest.min_compression_gain,
+            require_cross_branch_bridge=manifest.require_cross_branch_bridge,
+            max_human_anchor_distance=manifest.max_human_anchor_distance,
+            trivial_identity_policy=manifest.trivial_identity_policy,
+            base_dag=base_dag,
+            base_status=base_status,
+            anchors=anchors,
+        )
+    except RsiError as exc:
+        report["rsi"] = {
+            "status": "failed",
+            "ok": False,
+            "violation_count": 0,
+            "violations": [],
+            "error": str(exc),
+        }
+        report["ok"] = False
+        report["violations"].append(
+            {
+                "rule": "rsi_evaluation",
+                "category": "rsi",
+                "severity": "error",
+                "message": f"RSI gates could not be evaluated: {exc}",
+                "remediation": "Fix the [rsi] manifest settings or the Proof DAG so the gates can run.",
+                "file": lean_targets[0],
+                "line": 0,
+                "column": 0,
+                "snippet": "",
+            }
+        )
+    else:
+        payload = rsi_result.to_dict()
+        payload["status"] = "passed" if rsi_result.ok else "failed"
+        payload["anchors"] = anchors
+        payload["base_status"] = base_status
+        payload["base_dag_supplied"] = base_dag is not None
+        report["rsi"] = payload
+        if not rsi_result.ok:
+            report["ok"] = False
+            for violation in rsi_result.violations:
+                item = violation.to_dict()
+                item.update(
+                    {
+                        "category": "rsi",
+                        "severity": "error",
+                        "file": lean_targets[0],
+                        "line": 0,
+                        "column": 0,
+                        "snippet": "",
+                    }
+                )
+                report["violations"].append(item)
+
     base_payload = None
     base_sha = os.environ.get("BASE_SHA", "")
     if base_sha:
@@ -214,9 +409,11 @@ def main() -> int:
                 }
                 report["violations"].append(violation)
                 report["ok"] = False
-                annotation(violation)
         else:
             report["warnings"].append(f"cannot read {doc_path} at head for attribution freshness check")
+
+    for violation in report["violations"]:
+        annotation(violation)
 
     path = write_json("attribution.json", report)
     emit("attribution", str(path))
@@ -231,6 +428,14 @@ def main() -> int:
         f"* DAG hash: {report.get('dag_hash')}",
         "",
     ]
+    rsi = report.get("rsi")
+    if isinstance(rsi, dict):
+        lines.append(f"* RSI gates: {rsi.get('status')}")
+        for violation in rsi.get("violations") or []:
+            lines.append(
+                f"* RSI violation [{violation.get('rule')}]: {violation.get('message')}"
+            )
+        lines.append("")
     if report["warnings"]:
         lines.append("Warnings: " + "; ".join(report["warnings"]))
     summary("\n".join(lines))

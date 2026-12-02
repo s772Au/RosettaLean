@@ -19,6 +19,35 @@ Everything in this directory is normative unless marked **informative**.
 | [security.md](security.md) | Zero-trust admission rules for externally submitted Lean patches |
 | [rosettalean.example.toml](rosettalean.example.toml) | Valid, fully commented reference manifest |
 
+## Frozen contract v1.0 (single source of truth)
+
+Both RosettaLean and downstream repositories (OpenPolyMath) pin the following
+interface. Changes require a protocol major-version bump.
+
+1. **Toolchain.** Every repository declares `[lean].toolchain = "leanprover/lean4:v4.36.0"`
+   and `lean-toolchain` must contain the same string; `lean_meta/lean-toolchain` in
+   this repository pins the same release.
+2. **Manifest** (`spec/schemas/rosettalean.schema.json`): `[project]` (with
+   `joint_attribution`), `[paths]` (`theorems_root` plus optional
+   `registration_files`, default `["theorems.lean", "OpenPolymath.lean"]`),
+   `[lean]` (`toolchain`, `mathlib_revision`), `[claims]` (`ttl_hours` default 2,
+   `max_active_claims_per_user` default 3) and `[rsi]` (`min_compression_gain`
+   default 0.15, `require_cross_branch_bridge` default true,
+   `max_human_anchor_distance` default 2, `trivial_identity_policy`).
+3. **Frontmatter** (`spec/schemas/frontmatter.schema.json`): `schema_version: 1`,
+   `id`, `lean_file`, `status` (`verified` | `open_sorry`), `source_ref`,
+   `dependencies`, `contributors` (personal authors, descending score),
+   `joint_attribution` (required; rendered after the personal authors in
+   documents and `AUTHORS.md`), `trajectory_hash`.
+4. **Action interface** (`action/action.yml`): input `mode` with exactly
+   `verify` | `claim` | `claim-gc` | `attribution-sync`; outputs `verdict`,
+   `checked`, `sorry-count`, `changed-paths`; input `sandbox` limited to
+   `docker` | `auto` | `local` (default `docker`) and `allow-local` default
+   `"false"`.
+5. **CLI subcommands.** The worker CLI implements `init`, `run`,
+   `verify-local`, `translate` and `status`; downstream documentation targets
+   exactly this surface.
+
 ## Conformance levels
 
 * **Manifest conformance** - `rosettalean.toml` validates against the manifest schema.

@@ -1,8 +1,10 @@
-name: RosettaLean Verify
+name: RosettaLean
 description: >-
-  Network-denied admission for zero-server mathematics repositories: static policy
-  preflight, Mathlib-cache-aware kernel check, statement pinning, paired-document
-  conformance, Proof DAG extraction and an attribution preview comment.
+  Contract v1.0 GitHub Action: network-denied admission for zero-server
+  mathematics repositories (mode "verify") plus the GitHub-native collaboration
+  modes: referee `/claim` and `/release` leases ("claim"), scheduled lease
+  garbage collection ("claim-gc") and post-merge attribution regeneration
+  ("attribution-sync").
 author: The RosettaLean Authors
 branding:
   icon: check-circle
@@ -10,9 +12,17 @@ branding:
 
 inputs:
   token:
-    description: GitHub token used to read PR metadata and post the attribution comment.
+    description: GitHub token used to read issue/PR metadata and post comments.
     required: false
     default: ${{ github.token }}
+  mode:
+    description: >-
+      Action mode: "verify" (default) runs the admission chain, "claim" handles an
+      issue_comment /claim or /release, "claim-gc" expires stale referee leases,
+      "attribution-sync" rewrites pair frontmatter, AUTHORS.md and the SBOM after a
+      merge. Any other value fails closed.
+    required: false
+    default: verify
   config:
     description: Path to rosettalean.toml inside the consumer repository.
     required: false
@@ -25,6 +35,18 @@ inputs:
     description: Head revision of the pull request.
     required: false
     default: ${{ github.event.pull_request.head.sha }}
+  base-ref:
+    description: >-
+      Base revision for the attribution-sync changed-file diff (defaults to the
+      push event "before" revision; base-sha is the fallback).
+    required: false
+    default: ${{ github.event.before }}
+  head-ref:
+    description: >-
+      Head revision for the attribution-sync changed-file diff (defaults to the
+      merge commit; head-sha is the fallback).
+    required: false
+    default: ${{ github.sha }}
   python-version:
     description: Python interpreter version for the tooling.
     required: false
@@ -38,10 +60,12 @@ inputs:
     required: false
     default: "true"
   sandbox:
-    description: Kernel-check backend ("docker" for the isolated container, "local" for development only, "auto").
+    description: >-
+      Kernel-check backend; only "docker", "auto" and "local" are accepted and
+      any other value fails closed before a stage runs.
     required: false
     default: docker
-  allow-local-sandbox:
+  allow-local:
     description: Accept the non-isolated local backend (development/dry-run only).
     required: false
     default: "false"
@@ -50,7 +74,10 @@ inputs:
     required: false
     default: "true"
   image:
-    description: Verifier sandbox image reference.
+    description: >-
+      Verifier sandbox image repository (the tag is replaced by the short sha256
+      of the pinned lean-toolchain, so a toolchain bump invalidates the image and
+      the Lake cache key).
     required: false
     default: rosettalean/verifier:0.1.0
   attribution-comment:
@@ -80,6 +107,18 @@ outputs:
   contributor-block:
     description: Path to the rendered contributor block.
     value: ${{ steps.attribution.outputs.contributor_block }}
+  verdict:
+    description: Final mode verdict ("pass" or "fail") computed by summarize.py.
+    value: ${{ steps.summarize.outputs.verdict }}
+  checked:
+    description: Number of files/issues checked by the mode, computed by summarize.py.
+    value: ${{ steps.summarize.outputs.checked }}
+  sorry-count:
+    description: Kernel sorry warnings plus preflight sorry violations.
+    value: ${{ steps.summarize.outputs.sorry-count }}
+  changed-paths:
+    description: JSON list of the changed paths seen by the workflow.
+    value: ${{ steps.summarize.outputs.changed-paths }}
 
 runs:
   using: composite
@@ -88,6 +127,18 @@ runs:
       uses: actions/setup-python@v5
       with:
         python-version: ${{ inputs.python-version }}
+
+    - name: Validate inputs
+      id: validate
+      shell: bash
+      env:
+        MODE: ${{ inputs.mode }}
+        SANDBOX: ${{ inputs.sandbox }}
+        ALLOW_LOCAL: ${{ inputs.allow-local }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        python "$ACTION_PATH/scripts/validate_inputs.py"
 
     - name: Install RosettaLean tooling
       shell: bash
@@ -102,6 +153,7 @@ runs:
 
     - name: Prepare pull-request diff
       id: diff
+      if: steps.validate.outputs.mode == 'verify'
       shell: bash
       env:
         BASE_SHA: ${{ inputs.base-sha }}
@@ -115,12 +167,13 @@ runs:
           : > "$REPORT_DIR/change.diff"
           echo "is_pr=false" >> "$GITHUB_OUTPUT"
         else
-          git diff --no-color --no-ext-diff --find-renames "$BASE_SHA"..."$HEAD_SHA" > "$REPORT_DIR/change.diff"
-          git diff --name-only --find-renames "$BASE_SHA"..."$HEAD_SHA" > "$REPORT_DIR/changed-files.txt"
+          git diff --no-color --no-ext-diff --find-renames "$BASE_SHA..."$HEAD_SHA > "$REPORT_DIR/change.diff"
+          git diff --name-only --find-renames "$BASE_SHA..."$HEAD_SHA > "$REPORT_DIR/changed-files.txt"
           echo "is_pr=true" >> "$GITHUB_OUTPUT"
         fi
 
     - name: Static admission (policy, pinning, paired documents)
+      if: steps.validate.outputs.mode == 'verify'
       shell: bash
       env:
         REPORT_DIR: ${{ inputs.report-dir }}
@@ -133,8 +186,20 @@ runs:
         set -euo pipefail
         python "$ACTION_PATH/scripts/static_admission.py"
 
+    - name: Resolve pinned toolchain and sandbox image tag
+      id: sandbox_image
+      if: steps.validate.outputs.mode == 'verify'
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+        CONFIG: ${{ inputs.config }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        python "$ACTION_PATH/scripts/resolve_sandbox_image.py"
+
     - name: Install pinned Lean toolchain
-      if: inputs.setup-toolchain == 'true'
+      if: steps.validate.outputs.mode == 'verify' && inputs.setup-toolchain == 'true'
       shell: bash
       run: |
         set -euo pipefail
@@ -152,18 +217,18 @@ runs:
 
     - name: Restore Lake cache
       id: lake-cache
-      if: inputs.mathlib-cache == 'true' && inputs.setup-toolchain == 'true'
+      if: steps.validate.outputs.mode == 'verify' && inputs.mathlib-cache == 'true' && inputs.setup-toolchain == 'true'
       uses: actions/cache@v4
       with:
         path: |
           .lake
           ~/.elan
-        key: rosettalean-lake-${{ runner.os }}-${{ hashFiles('lean-toolchain', 'lake-manifest.json', 'lakefile.toml', 'lakefile.lean') }}
+        key: rosettalean-lake-${{ runner.os }}-${{ steps.sandbox_image.outputs.toolchain-hash }}-${{ hashFiles('lean-toolchain', 'lake-manifest.json', 'lakefile.toml', 'lakefile.lean') }}
         restore-keys: |
           rosettalean-lake-${{ runner.os }}-
 
     - name: Fetch Mathlib cache on miss
-      if: inputs.mathlib-cache == 'true' && steps.lake-cache.outputs.cache-hit != 'true'
+      if: steps.validate.outputs.mode == 'verify' && inputs.mathlib-cache == 'true' && steps.lake-cache.outputs.cache-hit != 'true'
       shell: bash
       run: |
         set -euo pipefail
@@ -172,28 +237,35 @@ runs:
         fi
 
     - name: Build verifier sandbox image
-      if: inputs.sandbox == 'docker' && inputs.build-image == 'true'
+      if: steps.validate.outputs.mode == 'verify' && steps.validate.outputs.sandbox == 'docker' && inputs.build-image == 'true'
       shell: bash
       env:
-        IMAGE: ${{ inputs.image }}
+        IMAGE: ${{ steps.sandbox_image.outputs.image }}
+        TOOLCHAIN: ${{ steps.sandbox_image.outputs.toolchain }}
+        TOOLCHAIN_HASH: ${{ steps.sandbox_image.outputs.toolchain-hash }}
         ACTION_PATH: ${{ github.action_path }}
       run: |
         set -euo pipefail
         if docker image inspect "$IMAGE" >/dev/null 2>&1; then
           echo "sandbox image $IMAGE already present"
-        else
-          docker build -t "$IMAGE" "$ACTION_PATH/../verifier"
+          exit 0
         fi
+        docker build \
+          --build-arg "LEAN_TOOLCHAIN=$TOOLCHAIN" \
+          --label "rosettalean.lean-toolchain=$TOOLCHAIN_HASH" \
+          -t "$IMAGE" \
+          "$ACTION_PATH/../verifier"
 
     - name: Network-denied kernel check
       id: kernel
+      if: steps.validate.outputs.mode == 'verify'
       shell: bash
       env:
         REPORT_DIR: ${{ inputs.report-dir }}
         CONFIG: ${{ inputs.config }}
         SANDBOX: ${{ inputs.sandbox }}
-        ALLOW_LOCAL: ${{ inputs.allow-local-sandbox }}
-        IMAGE: ${{ inputs.image }}
+        ALLOW_LOCAL: ${{ inputs.allow-local }}
+        IMAGE: ${{ steps.sandbox_image.outputs.image }}
         ACTION_PATH: ${{ github.action_path }}
       run: |
         set -euo pipefail
@@ -201,6 +273,7 @@ runs:
 
     - name: Proof DAG and attribution preview
       id: attribution
+      if: steps.validate.outputs.mode == 'verify'
       shell: bash
       env:
         REPORT_DIR: ${{ inputs.report-dir }}
@@ -212,7 +285,7 @@ runs:
         python "$ACTION_PATH/scripts/attribution.py"
 
     - name: Post attribution preview comment
-      if: always() && inputs.attribution-comment == 'true' && github.event_name == 'pull_request' && github.event.pull_request.number
+      if: always() && steps.validate.outputs.mode == 'verify' && inputs.attribution-comment == 'true' && github.event_name == 'pull_request' && github.event.pull_request.number
       shell: bash
       env:
         REPORT_DIR: ${{ inputs.report-dir }}
@@ -227,7 +300,7 @@ runs:
 
     - name: Combine reports
       id: combine
-      if: always()
+      if: always() && steps.validate.outputs.mode == 'verify'
       shell: bash
       env:
         REPORT_DIR: ${{ inputs.report-dir }}
@@ -236,6 +309,55 @@ runs:
         set -euo pipefail
         python "$ACTION_PATH/scripts/combine.py"
 
+    - name: Referee /claim and /release comments
+      id: claim
+      if: steps.validate.outputs.mode == 'claim' && !github.event.issue.pull_request
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.token }}
+        GITHUB_REPOSITORY: ${{ github.repository }}
+        GITHUB_API_URL: ${{ github.api_url }}
+        ISSUE_NUMBER: ${{ github.event.issue.number }}
+        COMMENT_BODY: ${{ github.event.comment.body }}
+        COMMENT_AUTHOR: ${{ github.event.comment.user.login }}
+        CONFIG: ${{ inputs.config }}
+        REPORT_DIR: ${{ inputs.report-dir }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        python "$ACTION_PATH/scripts/claim.py"
+
+    - name: Expire stale claim leases
+      id: claim_gc
+      if: steps.validate.outputs.mode == 'claim-gc'
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.token }}
+        GITHUB_REPOSITORY: ${{ github.repository }}
+        GITHUB_API_URL: ${{ github.api_url }}
+        CONFIG: ${{ inputs.config }}
+        REPORT_DIR: ${{ inputs.report-dir }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        python "$ACTION_PATH/scripts/claim_gc.py"
+
+    - name: Sync attribution artifacts after merge
+      id: attribution_sync
+      if: steps.validate.outputs.mode == 'attribution-sync'
+      shell: bash
+      env:
+        GITHUB_WORKSPACE: ${{ github.workspace }}
+        BASE_SHA: ${{ inputs.base-ref || inputs.base-sha }}
+        HEAD_SHA: ${{ inputs.head-ref || inputs.head-sha }}
+        CONFIG: ${{ inputs.config }}
+        WORKFLOW: ${{ github.event_name }}
+        REPORT_DIR: ${{ inputs.report-dir }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        python "$ACTION_PATH/scripts/attribution_sync.py"
+
     - name: Upload admission artifacts
       if: always()
       uses: actions/upload-artifact@v4
@@ -243,3 +365,15 @@ runs:
         name: rosettalean-reports
         path: ${{ inputs.report-dir }}
         if-no-files-found: warn
+
+    - name: Summarize results
+      id: summarize
+      if: always()
+      shell: bash
+      env:
+        MODE: ${{ steps.validate.outputs.mode }}
+        REPORT_DIR: ${{ inputs.report-dir }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        python "$ACTION_PATH/scripts/summarize.py"

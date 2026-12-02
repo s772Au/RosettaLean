@@ -14,7 +14,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from rosettalean_verifier.gitutil import blame
+from rosettalean_verifier.gitutil import blame, show_blob
+from rosettalean_verifier.tokenize import tokenize
 
 from .source_extract import collect_declarations
 
@@ -85,6 +86,29 @@ def _handle_from_email(email: str, name: str) -> str | None:
     return fallback or None
 
 
+def _code_lines_at_rev(
+    root: Path,
+    path: str,
+    rev: str,
+    cache: dict[str, set[int]],
+) -> set[int]:
+    """Lines that contain real code at *rev* (comments and blank lines excluded).
+
+    Blame attributes every line, including comments and whitespace. Without this
+    filter a contributor could "own" a declaration by adding blank lines or
+    comment banners inside its range (red-team P1-04: empty-line credit theft).
+    """
+    if path in cache:
+        return cache[path]
+    source = show_blob(root, rev, path)
+    if source is None:
+        candidate = root / path
+        source = candidate.read_text(encoding="utf-8", errors="replace") if candidate.is_file() else ""
+    lines = {token.line for token in tokenize(source) if token.kind not in ("comment", "eof")}
+    cache[path] = lines
+    return lines
+
+
 def authorship_from_git(
     root: str | Path,
     dag: dict[str, Any],
@@ -103,6 +127,7 @@ def authorship_from_git(
     project_ids = [str(node["id"]) for node in dag.get("nodes", []) if node.get("layer") == "project"]
     authorship = Authorship(rev=rev)
     blame_cache: dict[str, dict[int, Any]] = {}
+    code_cache: dict[str, set[int]] = {}
 
     for node_id in project_ids:
         local = local_index.get(node_id)
@@ -127,8 +152,13 @@ def authorship_from_git(
             continue
         start = local.declaration.line
         end = max(start, local.declaration.end_line)
+        code_lines = _code_lines_at_rev(root_path, path, rev, code_cache)
         counts: dict[str, dict[str, Any]] = {}
         for line_number in range(start, end + 1):
+            # Blank lines and comments do not carry authorship: counting only real
+            # code lines prevents "empty line" credit theft inside a declaration.
+            if line_number not in code_lines:
+                continue
             entry = line_blame.get(line_number)
             if entry is None:
                 continue

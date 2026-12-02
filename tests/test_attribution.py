@@ -112,6 +112,120 @@ def test_scoring_requires_authorship() -> None:
         score_dag(SYNTHETIC_DAG, {})
 
 
+def test_attribution_budget_caps_lemma_farming() -> None:
+    # A spammer splits work into 20 tiny wrapper lemmas that the root theorem
+    # references directly; before P1-04 every direct reference minted fresh score,
+    # so 20 junk lemmas could outrank the author of the actual proof.
+    nodes = [
+        {
+            "id": "A.root",
+            "short": "root",
+            "kind": "theorem",
+            "layer": "project",
+            "declared_in_repo": True,
+            "statement_size": 20,
+            "proof_size": 400,
+            "depth": 0,
+            "fanout": 20,
+            "is_root": True,
+            "depends_on": [f"A.junk{i}" for i in range(20)],
+        }
+    ]
+    edges = []
+    for index in range(20):
+        node_id = f"A.junk{index}"
+        nodes.append(
+            {
+                "id": node_id,
+                "short": f"junk{index}",
+                "kind": "theorem",
+                "layer": "project",
+                "declared_in_repo": True,
+                "statement_size": 2,
+                "proof_size": 1,
+                "depth": 1,
+                "fanout": 0,
+                "is_root": False,
+                "depends_on": [],
+            }
+        )
+        edges.append({"from": "A.root", "to": node_id, "kind": "value"})
+    dag = {
+        "schema_version": "1.0",
+        "target": {"name": "A.root", "kind": "theorem"},
+        "nodes": nodes,
+        "edges": edges,
+        "roots": ["A.root"],
+        "sbom": {"infrastructure": [], "project": [node["id"] for node in nodes]},
+        "metrics": {"node_count": len(nodes)},
+        "generator": {"backend": "source-heuristic", "version": "0.1.0"},
+        "generated_at": "2026-01-01T00:00:00Z",
+    }
+    authorship = {
+        "A.root": [{"id": "real", "name": "Real Prover", "share": 1.0}],
+    }
+    for index in range(20):
+        authorship[f"A.junk{index}"] = [{"id": "spam", "name": "Spammer", "share": 1.0}]
+    result = score_dag(dag, authorship, joint_attribution="The Collaboration")
+    scores = {contributor.name: contributor.score for contributor in result.contributors}
+    assert [contributor.name for contributor in result.contributors][0] == "Real Prover"
+    assert scores["Real Prover"] > scores.get("Spammer", 0.0)
+    # fixed per-target budget: total credit cannot grow by adding junk lemmas
+    assert sum(scores.values()) == pytest.approx(100.0, abs=1.0)
+    assert scores.get("Spammer", 0.0) < 25.0
+
+
+def test_trivial_identity_policy_reject_zeroes_tiny_wrappers() -> None:
+    dag = {
+        "schema_version": "1.0",
+        "target": {"name": "A.root", "kind": "theorem"},
+        "nodes": [
+            {"id": "A.root", "short": "root", "kind": "theorem", "layer": "project", "declared_in_repo": True,
+             "statement_size": 20, "proof_size": 300, "depth": 0, "fanout": 1, "is_root": True,
+             "depends_on": ["A.wrapper"]},
+            {"id": "A.wrapper", "short": "wrapper", "kind": "theorem", "layer": "project", "declared_in_repo": True,
+             "statement_size": 2, "proof_size": 1, "depth": 1, "fanout": 0, "is_root": False, "depends_on": []},
+        ],
+        "edges": [{"from": "A.root", "to": "A.wrapper", "kind": "value"}],
+        "roots": ["A.root"],
+        "sbom": {"infrastructure": [], "project": ["A.root", "A.wrapper"]},
+        "metrics": {"node_count": 2},
+        "generator": {"backend": "source-heuristic", "version": "0.1.0"},
+        "generated_at": "2026-01-01T00:00:00Z",
+    }
+    authorship = {
+        "A.root": [{"id": "real", "name": "Real", "share": 1.0}],
+        "A.wrapper": [{"id": "wrapper", "name": "Wrapper", "share": 1.0}],
+    }
+    folded = score_dag(dag, authorship)
+    assert folded.node_scores["A.wrapper"] < folded.node_scores["A.root"] / 10
+    rejected = score_dag(dag, authorship, config=AttributionConfig(trivial_identity_policy="reject"))
+    assert rejected.node_scores["A.wrapper"] == 0.0
+
+
+def test_blank_and_comment_lines_cannot_steal_authorship(git_repo) -> None:
+    from rosettalean_meta.driver import extract_artifacts
+    from rosettalean_meta.attribution import authorship_from_git
+
+    path, ada, grace = git_repo
+    # Mallory inserts blank lines and a comment banner *inside* the declaration.
+    source = (path / "theorems/number_theory/primes.lean").read_text(encoding="utf-8")
+    sabotaged = source.replace("  obtain ⟨p, hpn, hp⟩ := Nat.exists_infinite_primes n", "-- banner\n\n\n  obtain ⟨p, hpn, hp⟩ := Nat.exists_infinite_primes n")
+    (path / "theorems/number_theory/primes.lean").write_text(sabotaged, encoding="utf-8")
+    commit_all(path, "mallory adds blank lines", name="Mallory", email="mallory@example.com")
+    result = extract_artifacts(
+        root=path,
+        lean_file="theorems/number_theory/primes.lean",
+        lean_name="OpenPolymath.NumberTheory.exists_prime_gt",
+        backend="source",
+    )
+    ownership = authorship_from_git(path, result.dag, rev="HEAD")
+    shares = ownership.by_node["OpenPolymath.NumberTheory.exists_prime_gt"]
+    emails = {share["email"] for share in shares}
+    assert "mallory@example.com" not in emails
+    assert sum(share["share"] for share in shares) == pytest.approx(1.0)
+
+
 def test_weights_must_sum_to_one() -> None:
     with pytest.raises(ScoringError, match="sum to 1.0"):
         AttributionConfig(weights={"direct_reference": 0.5, "compression": 0.5, "depth": 0.5, "reuse": 0.5})

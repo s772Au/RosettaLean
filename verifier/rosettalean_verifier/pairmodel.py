@@ -145,7 +145,7 @@ def build_pair(
     domain = domain or parts[-2]
     date_stamp = now or _utc_now()
     frontmatter: dict[str, Any] = {
-        "schema_version": "1.0",
+        "schema_version": 1,
         "id": theorem_id,
     }
     if title:

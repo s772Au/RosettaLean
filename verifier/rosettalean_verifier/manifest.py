@@ -95,6 +95,15 @@ def _apply_defaults(raw: dict[str, Any]) -> dict[str, Any]:
     paths = raw.setdefault("paths", {})
     paths.setdefault("trajectory_root", "trajectories")
     paths.setdefault("dag_root", "dag")
+    paths.setdefault("registration_files", ["theorems.lean", "OpenPolymath.lean"])
+    claims = raw.setdefault("claims", {})
+    claims.setdefault("ttl_hours", 2)
+    claims.setdefault("max_active_claims_per_user", 3)
+    rsi = raw.setdefault("rsi", {})
+    rsi.setdefault("min_compression_gain", 0.15)
+    rsi.setdefault("require_cross_branch_bridge", True)
+    rsi.setdefault("max_human_anchor_distance", 2)
+    rsi.setdefault("trivial_identity_policy", "fold")
     collab = raw.setdefault("collaboration", {})
     collab.setdefault("claim_timeout_hours", 2)
     collab.setdefault("claim_label", "claimed")
@@ -208,8 +217,48 @@ class Manifest:
         return self.raw["paths"]["dag_root"].strip("/")
 
     @property
+    def registration_files(self) -> list[str]:
+        return [name.replace("\\", "/").strip("/") for name in self.raw["paths"].get("registration_files", [])]
+
+    def is_registration_file(self, path: str) -> bool:
+        normalized = path.replace("\\", "/").strip("/")
+        return normalized in self.registration_files
+
+    @property
+    def claims_settings(self) -> dict[str, Any]:
+        return dict(self.raw.get("claims", {}))
+
+    @property
     def claim_timeout_hours(self) -> float:
+        """Lease TTL; claims.ttl_hours is authoritative, collaboration is legacy."""
+        claims = self.raw.get("claims", {})
+        if "ttl_hours" in claims:
+            return float(claims["ttl_hours"])
         return float(self.raw["collaboration"]["claim_timeout_hours"])
+
+    @property
+    def max_active_claims_per_user(self) -> int:
+        return int(self.raw.get("claims", {}).get("max_active_claims_per_user", 3))
+
+    @property
+    def rsi_settings(self) -> dict[str, Any]:
+        return dict(self.raw.get("rsi", {}))
+
+    @property
+    def min_compression_gain(self) -> float:
+        return float(self.rsi_settings.get("min_compression_gain", 0.15))
+
+    @property
+    def require_cross_branch_bridge(self) -> bool:
+        return bool(self.rsi_settings.get("require_cross_branch_bridge", True))
+
+    @property
+    def max_human_anchor_distance(self) -> int:
+        return int(self.rsi_settings.get("max_human_anchor_distance", 2))
+
+    @property
+    def trivial_identity_policy(self) -> str:
+        return str(self.rsi_settings.get("trivial_identity_policy", "fold"))
 
     @property
     def claim_label(self) -> str:

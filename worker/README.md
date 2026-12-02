@@ -30,11 +30,19 @@ Environment overrides exist for CI/containers: `ROSETTALEAN_GITHUB_TOKEN`,
 ## The run (one issue)
 
 1. **Select** open issues with the `status:open` label, excluding `claimed`, and
-   require a valid `rosettalean:meta` block.
+   require valid task metadata. Two transports are accepted: the machine-readable
+   `<!-- rosettalean:meta -->` YAML block and the standard GitHub Issue Form
+   Markdown (`### Field` followed by the value), so humans creating an issue from
+   the web template produce a task the worker can pick up.
 2. **Claim** (`claims.py`): post `/claim <worker-id>`; poll until a referee-bot
    `/claimed-by @<login> until <ISO8601>` lease confirms ownership, or until the
    deterministic first-come rule confirms it. A worker never starts inference
    before the lock is confirmed. Losing returns `claim_lost` and exits quietly.
+   Claims older than the lease TTL are ignored (no dead-worker deadlock), releases
+   are ordered by `(comment timestamp, comment id)` so a same-second `/release`
+   still revokes the claim, and `renew()` posts `/renew` only (never a duplicate
+   `/claim`). A worker waits one polling period for a configured referee bot
+   before falling back to first-come.
 3. **Clone** the upstream repository anonymously into a temporary workspace; create
    the branch `rosettalean/issue-<n>-<worker-id>`.
 4. **Generate** with the translator pipeline: retrieval alignment, reasoning plan,
@@ -48,10 +56,11 @@ Environment overrides exist for CI/containers: `ROSETTALEAN_GITHUB_TOKEN`,
 8. **Verify locally**: the whole admission pipeline (preflight, path policy,
    statement pinning, kernel check through `lake`/Docker, pair conformance) must
    pass. No verification, no PR.
-9. **Publish** through the GitHub Contents API: ensure the fork, create the branch
-   from the base SHA, PUT the `.lean`, `.md`, trajectory JSONL and DAG JSON, open the
-   PR (`Closes #<issue>`, trajectory summary, attribution preview), then comment
-   `/done <pr>`.
+9. **Publish** through the Git Data API as **one commit** (blobs → tree → commit →
+   ref), falling back to per-file Contents-API commits if the API rejects the
+   single-commit path. The fork is created asynchronously (202), so the worker polls
+   until it is readable before pushing. Then it opens the PR (`Closes #<issue>`,
+   trajectory summary, attribution preview) and comments `/done <pr>`.
 10. **Fail soft**: on any failure the worker comments why and posts `/release`, so
     the issue never stays locked by a worker that gave up.
 
@@ -68,7 +77,9 @@ Environment overrides exist for CI/containers: `ROSETTALEAN_GITHUB_TOKEN`,
 ## Security notes
 
 * the PAT is used for API calls only; the sandbox container never receives it;
+* loopback endpoints (local Ollama, mock servers) bypass any system HTTP proxy, so
+  `HTTP_PROXY` cannot break local inference or tests;
 * the repository is cloned read-only/anonymously and nothing is pushed via git
-  credentials (Contents API only);
+  credentials (Git Data API for one-commit publishing, Contents API fallback);
 * the worker refuses to publish anything its local admission pipeline rejected;
 * workspace directories are removed after each run.

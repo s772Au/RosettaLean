@@ -151,7 +151,7 @@ def test_protected_file_deletion_is_rejected() -> None:
         "--- a/lean-toolchain\n"
         "+++ /dev/null\n"
         "@@ -1 +0,0 @@\n"
-        "-leanprover/lean4:v4.19.0\n"
+        "-leanprover/lean4:v4.36.0\n"
     )
     violations = protected_file_violations(parse_diff(patch), PROTECTED)
     assert [violation.rule for violation in violations] == ["protected_file"]

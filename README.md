@@ -47,7 +47,7 @@ contribution scoring interact.
 | `lean_meta/` | Lean 4 Lake package (`#rosettalean_dag`, `#rosettalean_tree`) + Python DAG/attribution engine |
 | `verifier/` | `rosettalean-verify`: token-level preflight, diff path policy, statement pinning, pair conformance, network-denied Docker sandbox |
 | `translator/` | `rosettalean-translate`: NL → Lean with mandatory Mathlib retrieval + iterative repair, Lean → structured Markdown |
-| `worker/` | `rosettalean-cli`: the volunteer edge client (claim → generate → verify → PR) |
+| `worker/` | `rosettalean` / `rosettalean-cli`: the volunteer edge client (claim → generate → verify → PR) |
 | `action/` | reusable composite GitHub Action + container variant |
 | `tests/` | pytest suite: malicious payload matrix, DAG/scoring, translator mocks, worker end-to-end against a mock GitHub |
 
@@ -55,7 +55,7 @@ contribution scoring interact.
 
 ```bash
 python -m pip install -e ".[dev]"
-pytest                                  # 232 tests, no network, no Lean needed
+pytest                                  # 350 tests, no network, no Lean needed
 ```
 
 Local checks on a downstream repository:
@@ -75,6 +75,19 @@ rosettalean-cli init --token "$GH_TOKEN" --login alice --owner OpenPolymath --re
 rosettalean-cli status --limit 5
 rosettalean-cli run --issue 42 --verifier-backend local   # claim → verify → PR
 ```
+
+## Frozen contract v1.0
+
+RosettaLean and downstream repositories (OpenPolyMath) share one frozen interface,
+normatively specified in [spec/README.md](spec/README.md):
+
+| Interface | v1.0 value |
+| --- | --- |
+| Lean toolchain | `leanprover/lean4:v4.36.0` everywhere (manifest, `lean-toolchain`, verifier image) |
+| Manifest | `[project]`, `[paths]` (+ optional `registration_files`), `[lean]`, `[claims]` (`ttl_hours` 2, `max_active_claims_per_user` 3), `[rsi]` (compression 0.15, cross-branch bridge, anchor distance 2, trivial identity policy) |
+| Frontmatter | `schema_version: 1`, required `joint_attribution` rendered after the personal authors |
+| Action | `mode` ∈ `verify` / `claim` / `claim-gc` / `attribution-sync`; outputs `verdict`, `checked`, `sorry-count`, `changed-paths`; `sandbox` ∈ `docker` / `auto` / `local`, `allow-local` default `false` |
+| Worker CLI | `init` / `run` / `verify-local` / `translate` / `status` |
 
 ## The five pieces
 
@@ -103,12 +116,31 @@ strings and code, and the rules match **tokens**, not substrings — `sorry` in 
 docstring is fine, an identifier `sorry_free` is fine, a tactic `sorry` is not.
 
 Rejected: `sorry`, `sorryAx`, `axiom`, `opaque`, `unsafe`, `partial`,
-`implemented_by`, `@[extern]`, `native_decide`, `unsafeCast`, `#eval`, `#run_cmd`,
-`IO.`, `System.`, custom `elab`/`macro`/`syntax` declarations, `initialize`.
+`implemented_by`, `@[extern]`, `native_decide`, `unsafeCast`, `admit`, `#eval`,
+`#run_cmd`, `IO.`, `System.`, custom `elab`/`macro`/`syntax` declarations,
+`initialize`/`builtin_initialize`, imports of
+`Lean`/`Lean.Elab`/`Lean.Meta`/`Init.System`/`Lake`, the attribute forms
+`@[command_elab]`/`@[term_elab]`/`@[tactic]`/`@[init]`/`@[macro]`/`@[elab]`/
+`@[implemented_by]`/`@[extern]`/`[csimp]`, notation/`infix*`/`prefix`/`postfix`,
+`include`/`variable` injection and declarations that shadow core type names.
+
+The lexer neutralises Lean's obfuscation layers before matching: French-quoted
+identifiers (`«sorryAx»`), `_root_.` prefixes and interpolated strings
+(`s!"{sorryAx ...}"`) are normalised/tokenized so their code is actually scanned.
+
 The same pipeline enforces the protected-file policy (no ordinary contributor PR
-may touch `.github/**`, `lakefile.*`, `lean-toolchain`, `rosettalean.toml`), rejects
-path traversal and binary `.lean` blobs, and pins theorem statements to the merge
-base (only proof bodies may change).
+may touch `.github/**`, `lakefile.*`, `lean-toolchain`, `rosettalean.toml`, while
+`paths.registration_files` entry points are explicitly modifiable), rejects path
+traversal, binary `.lean` blobs, every symbolic link (diff mode `120000` and git
+index entries alike), mode-only/empty-file diffs on protected paths, and pins
+theorem statements to the merge base.
+
+Kernel execution is not trusted on exit code alone: any "declaration uses 'sorry'"
+warning fails the run, and every changed theorem/lemma passes a `#print axioms`
+audit restricted to `{propext, Classical.choice, Quot.sound}`. Finally the
+elaborated `ConstantInfo.type` of each pinned declaration is compared between base
+and head, so shadowing tricks that elaborate to a different statement are caught
+even when the tokens look identical.
 
 Kernel checks run in `verifier/Dockerfile`: `--network=none`, read-only source
 mount, tmpfs workdir, `--memory/--cpus/--pids-limit`, `--cap-drop=ALL`,
@@ -129,8 +161,14 @@ value(lemma) = w_ref·direct_reference + w_comp·log(statement/proof)
 
 Proof bloat earns zero compression credit, so dumping thousands of trivial lemmas
 cannot buy authorship. Attribution is line-share aware (git blame over the
-declaration's exact range). Output: a contributor block sorted by descending score
-with deterministic tie-breaking and the project joint attribution appended.
+declaration's exact range, filtered to real code lines so blank/comment padding
+cannot steal credit) and the whole target theorem has a fixed attribution budget:
+splitting work into many wrappers cannot mint extra total credit, and trivial
+wrappers are folded out entirely. Output: a contributor block sorted by descending
+score with deterministic tie-breaking and the project joint attribution appended.
+The `[rsi]` gates then reject mediocre changes: minimum compression gain when
+refactoring verified modules, a required cross-branch dependency bridge, and a BFS
+distance limit to another literature-anchored module.
 
 ### 4. Bidirectional translation (`translator/`)
 
@@ -154,39 +192,49 @@ with deterministic tie-breaking and the project joint attribution appended.
 machine; the config file is written 0600 and redacted everywhere). Flow: claim the
 issue with `/claim` and wait for confirmation → clone anonymously → generate proof
 → commit locally → extract DAG → blame + score attribution → render the paired
-narrative → run the full admission pipeline locally → publish through the GitHub
-Contents API → open a PR with `Closes #N`, the trajectory summary and the
-attribution preview. Failure always releases the claim.
+narrative → run the full admission pipeline locally → publish through the Git Data
+API as a single commit (Contents API fallback) → open a PR with `Closes #N`, the
+trajectory summary and the attribution preview. Failure always releases the claim,
+and an expired lease never deadlocks the issue.
 
 ## Reusable GitHub Action
 
 ```yaml
 - uses: rosettalean/rosettalean/action@v1
   with:
+    mode: verify                    # verify | claim | claim-gc | attribution-sync
     config: rosettalean.toml
-    sandbox: docker
+    sandbox: docker                 # docker | auto | local
+    allow-local: "false"
 ```
 
-Stages: static admission → pinned toolchain + Mathlib cache → network-denied kernel
-check → paired-document conformance → Proof DAG extraction and attribution preview
-comment (`actions/cache`, `lake exe cache get`, artifacts, PR annotations).
-See `action/README.md`.
+Modes: `verify` runs static admission → pinned toolchain + Mathlib cache →
+network-denied kernel check with sorry/axiom/type audits → paired-document
+conformance → Proof DAG extraction, RSI gates and attribution preview comment.
+`claim` implements the `/claim`/`/release` referee with the per-user concurrency cap;
+`claim-gc` expires stale leases; `attribution-sync` regenerates frontmatter,
+`AUTHORS.md` and the SBOM after a merge. The image tag is content-addressed by the
+`lean-toolchain` hash and the image is built with
+`--build-arg LEAN_TOOLCHAIN=$(cat lean-toolchain)`, so a toolchain bump invalidates
+both the image and the Lake cache. See `action/README.md`.
 
 ## Security model in one paragraph
 
 Every external patch is hostile until proven otherwise: it is tokenised, screened
 against the forbidden-construct matrix, checked against the protected-path policy,
 pinned to the merge-base statement, and only then compiled inside a network-denied
-container with rlimits. The reviewer sees the exact token/line that violated a rule,
-the DAG-based attribution preview, and the trajectory hash that links the proof to
-its generation evidence. `spec/security.md` is the normative version, including the
-documented residual risks.
+container with rlimits. The compiler output itself is audited for sorry warnings and
+kernel axioms, statement pinning is reinforced with an elaborated-type comparison,
+and symbolic links are rejected outright. The reviewer sees the exact token/line
+that violated a rule, the DAG-based attribution preview plus RSI gate results, and
+the trajectory hash that links the proof to its generation evidence.
+`spec/security.md` is the normative version, including the documented residual risks.
 
 ## Development
 
 ```bash
-pytest -q                 # 232 tests; no network, no Docker, no Lean required
-cd lean_meta && lake build  # verifies the Lean extractor (requires elan)
+pytest -q                 # 350 tests; no network, no Docker, no Lean required
+cd lean_meta && lake build  # Lean 4.36.0 extractor build (verified under WSL2)
 docker build -t rosettalean/verifier:0.1.0 verifier/
 ```
 

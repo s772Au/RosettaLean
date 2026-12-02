@@ -103,6 +103,52 @@ Only the changed modules and their transitive in-repo imports are elaborated. Ma
 restored from a pre-built cache (`lake exe cache get`) before the sandbox starts; the
 sandbox itself performs no download.
 
+## 4b. Kernel-level final judgment
+
+A clean compiler exit code is **not** admission evidence. Two additional checks
+are mandatory for every declaration in a `verified` pull request:
+
+1. **Sorry detection.** Any transcript containing
+   `warning: declaration uses 'sorry'` fails the run even when the compiler
+   exits zero (a `sorry` can hide under a helper or a macro).
+2. **Axiom audit.** For each theorem/lemma in the changed files the verifier
+   appends `#print axioms <decl>` to a copy of the source and requires the
+   reported axiom set to be a subset of exactly
+   `{propext, Classical.choice, Quot.sound}`. `sorryAx`, `Lean.ofReduceBool`,
+   `Lean.trustCompiler` and any user-defined axiom are rejected. Missing
+   `#print axioms` output is a failure (fail closed).
+3. **Elaborated type audit.** Base and head `ConstantInfo.type` trees are
+   extracted with `#rosettalean_type` and compared after erasing binder names,
+   source positions and metadata. Token pinning can be fooled by shadowing
+   constructs; semantic type equality cannot.
+
+## 4c. Lexical and structural hardening (red-team follow-up)
+
+The static policy is token based, and the tokenizer must therefore neutralise
+Lean's own obfuscation layers:
+
+* identifiers are normalised before matching: every segment is unwrapped from
+  French quotes (`«sorryAx»`) and the leading `_root_.` prefix is dropped;
+* interpolated strings `s!"..."`, `m!"..."`, `f!"..."` are tokenized recursively —
+  their `{...}` bodies are code and are scanned as code, not swallowed as an
+  opaque string literal;
+* forbidden surface: `admit`, `builtin_initialize`, imports of
+  `Lean`/`Lean.Elab`/`Lean.Meta`/`Init.System`/`Lake`, and attribute forms
+  `@[command_elab]`, `@[term_elab]`, `@[tactic]`, `@[init]`, `@[macro]`,
+  `@[elab]`, `@[implemented_by]`, `@[extern]`, `@[csimp]` (including `attribute
+  [...]` statements);
+* declaration-injection surface: `notation`/`infix*`/`prefix`/`postfix`,
+  `include`/`variable`, global `attribute` commands, and declarations that
+  shadow core type names (`Nat`, `Type`, `Prop`, ...);
+* statement pinning handles `match ... with | ...` inside a type without
+  truncating the signature;
+* any symbolic link in the diff (mode `120000`) or in the git index is rejected
+  unconditionally, and the in-container loader refuses to dereference links;
+* mode-only and empty-file diffs still carry the path from the `diff --git`
+  header, so protected-path policy cannot be bypassed with a mode change;
+* only the `open_sorry` status may leave the `sorry` rule enabled; every other
+  dangerous construct remains forbidden there.
+
 ## 5. Residual risk
 
 * Lean kernel bugs (e.g. unsound `Quot`/universe bugs) are out of scope; RosettaLean

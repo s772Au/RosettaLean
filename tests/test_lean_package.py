@@ -15,7 +15,7 @@ LEAN_META = ROOT / "lean_meta"
 def test_lean_meta_layout() -> None:
     for name in ("lakefile.toml", "lean-toolchain", "RosettaLeanMeta.lean", "README.md"):
         assert (LEAN_META / name).is_file(), name
-    for name in ("Basic.lean", "Dag.lean", "Tree.lean"):
+    for name in ("Basic.lean", "Dag.lean", "Tree.lean", "TypeSig.lean"):
         assert (LEAN_META / "RosettaLeanMeta" / name).is_file(), name
 
 
@@ -30,6 +30,11 @@ def test_lean_commands_are_declared() -> None:
     assert "constantValue?" in dag
     assert "#rosettalean_tree" in tree
     assert "rosettaleanTreeCmd" in tree
+    type_sig = (LEAN_META / "RosettaLeanMeta" / "TypeSig.lean").read_text(encoding="utf-8")
+    assert "#rosettalean_type" in type_sig
+    assert "rosettaleanTypeCmd" in type_sig
+    assert "constantType" in type_sig
+    assert "exprJson" in type_sig
 
 
 def test_lakefile_declares_the_library() -> None:

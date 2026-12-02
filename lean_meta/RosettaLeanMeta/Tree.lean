@@ -42,20 +42,22 @@ def headLabel (e : Expr) : String :=
   | .proj _ _ _ => "projection"
   | _ => "term"
 
-/-- Children of a proof-term node: the arguments of the application spine. -/
-partial def childrenJson (args : List Expr) (path : String) (idx : Nat) (depth : Nat) : List String :=
-  match args with
-  | [] => []
-  | a :: rest =>
-    treeNodeJson a (path ++ "." ++ toString idx) (depth + 1)
-      :: childrenJson rest path (idx + 1) depth
+/-- JSON for one proof-term tree node.
 
-/-- JSON for one proof-term tree node. -/
+  `childrenJson` is local recursion so the two functions can be mutually recursive
+  without forward declarations (Lean rejects a call to a definition that is
+  declared later). -/
 partial def treeNodeJson (e : Expr) (path : String) (depth : Nat) : String :=
   let (head, args) := appSpine e
   let label := headLabel head
+  let rec childrenJson (remaining : List Expr) (idx : Nat) : List String :=
+    match remaining with
+    | [] => []
+    | a :: rest =>
+      treeNodeJson a (path ++ "." ++ toString idx) (depth + 1)
+        :: childrenJson rest (idx + 1)
   let children :=
-    if depth >= 8 then [] else childrenJson args path 0 depth
+    if depth >= 8 then [] else childrenJson args 0
   jsonObj [
     ("id", jsonStr path),
     ("goal", jsonStr ""),
@@ -64,6 +66,14 @@ partial def treeNodeJson (e : Expr) (path : String) (depth : Nat) : String :=
   ]
 
 /-- Extract the tree and write it to *outPath*. -/
+def rootChildren (e : Expr) : List String :=
+  let (_, args) := appSpine e
+  let rec go (remaining : List Expr) (idx : Nat) : List String :=
+    match remaining with
+    | [] => []
+    | a :: rest => treeNodeJson a ("t0." ++ toString idx) 1 :: go rest (idx + 1)
+  go args 0
+
 def runTreeExtraction (decl outPath : String) : CommandElabM Unit := do
   let env ← getEnv
   let declName := nameFromString decl
@@ -78,7 +88,7 @@ def runTreeExtraction (decl outPath : String) : CommandElabM Unit := do
         ("id", jsonStr "t0"),
         ("goal", jsonStr rootGoal),
         ("tactic", jsonStr "proof term"),
-        ("children", jsonArr (childrenJson (appSpine value).2 "t0" 0 0))
+        ("children", jsonArr (rootChildren value))
       ]
       let json := jsonObj [
         ("theorem", jsonStr decl),
@@ -91,7 +101,7 @@ def runTreeExtraction (decl outPath : String) : CommandElabM Unit := do
       ]
       liftIO (IO.FS.writeFile outPath json)
 
-syntax (name := rosettaleanTreeCmd) "#rosettalean_tree" term term : command
+syntax (name := rosettaleanTreeCmd) "#rosettalean_tree" term:max term:max : command
 
 @[command_elab rosettaleanTreeCmd]
 def elabRosettaLeanTree : CommandElab := fun stx => do

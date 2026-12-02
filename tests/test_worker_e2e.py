@@ -80,9 +80,14 @@ class FakeVerifierCompiler:
     def available(self) -> bool:
         return True
 
-    def compile(self, repo_root, files, *, timeout=None):
+    def compile(self, repo_root, files, *, timeout=None, axiom_targets=None):
         from rosettalean_verifier.sandbox import CompileResult
 
+        audit = [
+            {"file": path, "declaration": declaration, "axioms": [], "ok": True, "raw": "does not depend on any axioms"}
+            for path, declarations in (axiom_targets or {}).items()
+            for declaration in declarations
+        ]
         return CompileResult(
             ok=True,
             exit_code=0,
@@ -92,6 +97,7 @@ class FakeVerifierCompiler:
             diagnostics=[],
             backend=self.backend,
             network_enforced=self.network_enforced,
+            axiom_audit=audit,
         )
 
 
@@ -211,7 +217,7 @@ def test_worker_opens_a_verified_pull_request(world, tmp_path) -> None:
     assert "trajectory" in pull["body"].lower()
 
     branch = pull["head"].split(":", 1)[1]
-    files = world.server.state.branches[branch]
+    files = world.server.state.branch_files(branch)
     assert LEAN_PATH in files
     assert DOC_PATH in files
     assert any(path.endswith(".jsonl") for path in files)
@@ -220,6 +226,15 @@ def test_worker_opens_a_verified_pull_request(world, tmp_path) -> None:
     published_lean = files[LEAN_PATH]
     assert "sorry" not in published_lean
     assert "Nat.exists_infinite_primes" in published_lean
+
+    # P2: publishing goes through the Git Data API as one commit, not one commit
+    # per file through the Contents API.
+    assert world.server.state.git_data_calls >= 3
+    commit_sha = world.server.state.refs.get(branch)
+    assert commit_sha and commit_sha in world.server.state.commits
+    assert world.server.state.commits[commit_sha]["parents"]
+    assert len(world.server.state.commits) == 1
+    assert world.server.state.branches.get(branch, {}) == {}
 
     published_doc = files[DOC_PATH]
     assert "status: verified" in published_doc
@@ -231,9 +246,50 @@ def test_worker_opens_a_verified_pull_request(world, tmp_path) -> None:
     assert any(comment["body"].startswith("/done") for comment in comments)
 
 
+FORM_BODY = """### Theorem id
+
+openpolymath.number_theory.primes
+
+### Lean declaration name
+
+OpenPolymath.NumberTheory.exists_prime_gt
+
+### Paired Lean file
+
+theorems/number_theory/primes.lean
+
+### Natural-language statement
+
+For every natural number n there is a prime p with n < p.
+
+### Source reference
+
+Euclid, Elements IX.20
+"""
+
+
+def test_worker_picks_up_a_github_issue_form_task(world, tmp_path) -> None:
+    world.server.add_issue(number=2, title="Form-created task", body=FORM_BODY)
+    runner = _runner(world, tmp_path)
+    outcome = runner.run(only_issue=2, dry_run=True)[0]
+    assert outcome.status == "dry_run", outcome.message
+
+
+def test_issue_form_metadata_validates_for_the_worker() -> None:
+    from rosettalean_worker.runner import parse_issue_metadata
+
+    metadata = parse_issue_metadata(FORM_BODY)
+    assert metadata["theorem_id"] == "openpolymath.number_theory.primes"
+    assert metadata["lean_file"] == "theorems/number_theory/primes.lean"
+    assert metadata["lean_name"] == "OpenPolymath.NumberTheory.exists_prime_gt"
+    assert metadata["statement"].startswith("For every natural number")
+    assert metadata["source_ref"] == "Euclid, Elements IX.20"
+
+
 def test_second_worker_loses_the_claim(world, tmp_path) -> None:
     first = _runner(world, tmp_path)
-    first.run(only_issue=1)
+    first_outcome = first.run(only_issue=1)[0]
+    assert first_outcome.status == "pr_opened", first_outcome.message
     second = _runner(world, tmp_path, login="bob", token="bob-token")
     outcome = second.run(only_issue=1)[0]
     assert outcome.status == "claim_lost"

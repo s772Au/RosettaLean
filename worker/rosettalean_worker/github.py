@@ -34,6 +34,10 @@ class GitHubNotFound(GitHubError):
     """404 from the API (missing issue, file or repository)."""
 
 
+class GitHubTransient(GitHubError):
+    """A transport-level failure that may succeed on a fresh connection."""
+
+
 @dataclass
 class HttpResult:
     status: int
@@ -43,13 +47,30 @@ class HttpResult:
 
 Transport = Callable[[str, str, dict[str, str], bytes | None, float], HttpResult]
 
+LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1", "[::1]", "0.0.0.0"}
+
+
+def is_loopback_url(url: str) -> bool:
+    """True for local endpoints (local Ollama, test mock servers)."""
+    try:
+        host = urllib.parse.urlsplit(url).hostname
+    except ValueError:
+        return False
+    return (host or "").casefold() in LOOPBACK_HOSTS
+
 
 def urllib_transport(
     method: str, url: str, headers: dict[str, str], body: bytes | None, timeout: float
 ) -> HttpResult:
     request = urllib.request.Request(url, data=body, headers=headers, method=method)
+    # P2: a system HTTP(S)_PROXY must not intercept loopback traffic; urllib would
+    # otherwise send localhost requests through the proxy and fail with HTTP 502.
+    if is_loopback_url(url):
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    else:
+        opener = urllib.request.build_opener()
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with opener.open(request, timeout=timeout) as response:
             return HttpResult(
                 status=int(getattr(response, "status", 200)),
                 headers={key.lower(): value for key, value in response.headers.items()},
@@ -62,7 +83,11 @@ def urllib_transport(
             text=exc.read().decode("utf-8", "replace"),
         )
     except urllib.error.URLError as exc:
-        raise GitHubError(f"network error calling {url}: {exc.reason}") from exc
+        raise GitHubTransient(f"network error calling {url}: {exc.reason}") from exc
+    except (ConnectionError, TimeoutError, OSError) as exc:
+        # Windows occasionally aborts a keep-alive socket (HTTP/1.0 close race);
+        # mark it transient so idempotent GETs are retried on a new connection.
+        raise GitHubTransient(f"connection aborted calling {url}: {exc}") from exc
 
 
 @dataclass(frozen=True)
@@ -178,6 +203,11 @@ class GitHubClient:
         for attempt in range(self.retries + 1 if retry_allowed else 1):
             try:
                 result = self.transport(method.upper(), url, headers, body, self.timeout)
+            except GitHubTransient as exc:
+                if retry_allowed and attempt < self.retries:
+                    self._sleep(self.backoff_seconds * (2 ** attempt))
+                    continue
+                raise
             except GitHubError:
                 raise
             if result.status in expect:
@@ -252,11 +282,15 @@ class GitHubClient:
         payload: dict[str, Any] = {}
         if organization:
             payload["organization"] = organization
+        # Fork creation is idempotent (an existing fork answers 422/200), so it is
+        # safe to retry after a transient socket failure; a lost response for a
+        # mutating call must not fail the whole worker run.
         return self._request(
             "POST",
             f"/repos/{owner}/{repo}/forks",
             payload=payload,
             expect=(200, 201, 202),
+            retry=True,
         )
 
     def create_branch(self, owner: str, repo: str, branch: str, sha: str) -> dict[str, Any]:
@@ -316,6 +350,85 @@ class GitHubClient:
             "PUT",
             f"/repos/{owner}/{repo}/contents/{urllib.parse.quote(path)}",
             payload=payload,
+            expect=(200, 201),
+        )
+
+    # -- git data (single-commit publishing) -------------------------------
+    def get_git_commit(self, owner: str, repo: str, sha: str) -> dict[str, Any]:
+        return self._request("GET", f"/repos/{owner}/{repo}/git/commits/{sha}")
+
+    def create_git_blob(self, owner: str, repo: str, content: str) -> str:
+        data = self._request(
+            "POST",
+            f"/repos/{owner}/{repo}/git/blobs",
+            payload={"content": content, "encoding": "utf-8"},
+            expect=(201, 200),
+        )
+        sha = str(data.get("sha", ""))
+        if not sha:
+            raise GitHubError("git blob creation returned no sha")
+        return sha
+
+    def create_git_tree(
+        self,
+        owner: str,
+        repo: str,
+        entries: list[dict[str, Any]],
+        *,
+        base_tree: str | None = None,
+    ) -> str:
+        payload: dict[str, Any] = {"tree": entries}
+        if base_tree:
+            payload["base_tree"] = base_tree
+        data = self._request(
+            "POST",
+            f"/repos/{owner}/{repo}/git/trees",
+            payload=payload,
+            expect=(201, 200),
+        )
+        sha = str(data.get("sha", ""))
+        if not sha:
+            raise GitHubError("git tree creation returned no sha")
+        return sha
+
+    def create_git_commit(
+        self,
+        owner: str,
+        repo: str,
+        message: str,
+        tree: str,
+        parents: list[str],
+        *,
+        author_name: str | None = None,
+        author_email: str | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"message": message, "tree": tree, "parents": parents}
+        if author_name and author_email:
+            identity = {"name": author_name, "email": author_email}
+            payload["author"] = identity
+            payload["committer"] = identity
+        return self._request(
+            "POST",
+            f"/repos/{owner}/{repo}/git/commits",
+            payload=payload,
+            expect=(201, 200),
+        )
+
+    def create_git_ref(self, owner: str, repo: str, ref: str, sha: str) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            f"/repos/{owner}/{repo}/git/refs",
+            payload={"ref": ref, "sha": sha},
+            expect=(201, 200),
+        )
+
+    def update_git_ref(
+        self, owner: str, repo: str, ref: str, sha: str, *, force: bool = False
+    ) -> dict[str, Any]:
+        return self._request(
+            "PATCH",
+            f"/repos/{owner}/{repo}/git/{ref}",
+            payload={"sha": sha, "force": force},
             expect=(200, 201),
         )
 
@@ -444,6 +557,7 @@ __all__ = [
     "GitHubClient",
     "GitHubError",
     "GitHubNotFound",
+    "GitHubTransient",
     "HttpResult",
     "Issue",
     "IssueComment",

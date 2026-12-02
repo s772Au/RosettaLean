@@ -516,3 +516,54 @@ def test_repo_index_loading(tmp_path) -> None:
         tmp_path,
     )
     assert any(entry.entry.name.startswith("OpenPolymath") for entry in index.search("prime greater than"))
+
+
+def test_loopback_transport_bypasses_system_proxy(monkeypatch) -> None:
+    import http.server
+    import json
+    import threading
+
+    from rosettalean_translator.providers import urllib_transport
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802 - http.server API
+            length = int(self.headers.get("Content-Length") or 0)
+            self.rfile.read(length)
+            body = json.dumps({"choices": [{"message": {"content": "ok"}}]}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args) -> None:  # noqa: A002 - silence access logs
+            return
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:9")
+    monkeypatch.setenv("https_proxy", "http://127.0.0.1:9")
+    try:
+        result = urllib_transport(
+            f"http://127.0.0.1:{server.server_address[1]}/v1/chat/completions",
+            {"Content-Type": "application/json"},
+            b"{}",
+            5.0,
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert result.status == 200
+    assert "ok" in result.text
+
+
+def test_non_loopback_transport_still_allows_normal_urls(monkeypatch) -> None:
+    from rosettalean_translator.providers import is_loopback_url
+
+    assert is_loopback_url("http://localhost:11434/v1/models")
+    assert is_loopback_url("http://127.0.0.1:8080/v1")
+    assert is_loopback_url("http://[::1]:8080/v1")
+    assert not is_loopback_url("https://api.deepseek.com/v1")

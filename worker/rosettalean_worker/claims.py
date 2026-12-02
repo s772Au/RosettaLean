@@ -111,6 +111,7 @@ class ClaimCoordinator:
         poll_interval_seconds: float = 30.0,
         poll_timeout_seconds: float = 900.0,
         claim_timeout_hours: float = 2.0,
+        bot_grace_polls: int = 2,
         sleep: Callable[[float], None] = time.sleep,
         now: Callable[[], datetime] = utc_now,
     ) -> None:
@@ -123,6 +124,7 @@ class ClaimCoordinator:
         self.poll_interval = max(0.0, float(poll_interval_seconds))
         self.poll_timeout = max(0.0, float(poll_timeout_seconds))
         self.claim_timeout = timedelta(hours=float(claim_timeout_hours))
+        self._grace_polls = max(0, int(bot_grace_polls))
         self._sleep = sleep
         self._now = now
 
@@ -131,13 +133,18 @@ class ClaimCoordinator:
         """Announce and confirm the lock for *issue_number*."""
         comment = self._post_claim(issue_number)
         deadline = self._now() + timedelta(seconds=self.poll_timeout)
-        seen_own_comment = False
+        polls = 0
         while True:
-            outcome = self._evaluate(issue_number, comment.id, seen_own_comment)
+            outcome = self._evaluate(
+                issue_number,
+                comment.id,
+                allow_fallback=polls >= self._grace_polls,
+            )
             if outcome is not None:
                 return outcome
             if self._now() >= deadline:
                 return ClaimTimeout(issue_number=issue_number, worker_id=self.worker_id)
+            polls += 1
             self._sleep(self.poll_interval)
 
     def release(self, issue_number: int, *, note: str = "") -> None:
@@ -147,15 +154,39 @@ class ClaimCoordinator:
         self.client.create_comment(self.owner, self.repo, issue_number, body)
 
     def renew(self, issue_number: int) -> ClaimGranted | ClaimLost:
-        """Extend the lease (call this when work exceeds half the lease)."""
+        """Extend the lease without posting a second /claim comment.
+
+        The red-team report caught a duplicate-claim bug: renew() posted /renew and
+        then called claim(), which announced a *new* /claim every time. Besides
+        spamming the issue, that made the FCFS tie-break treat the renewal as a
+        fresh claim and could lose ownership to a competitor.
+        """
         self.client.create_comment(
             self.owner,
             self.repo,
             issue_number,
             f"/renew {self.worker_id}\n\n<!-- lease renewal -->",
         )
-        outcome = self.claim(issue_number)
-        return outcome  # type: ignore[return-value]
+        deadline = self._now() + timedelta(seconds=self.poll_timeout)
+        polls = 0
+        while True:
+            comments = self.client.list_comments(self.owner, self.repo, issue_number)
+            outcome = self._evaluate_comments(
+                issue_number, comments, self._now(), None, allow_fallback=polls >= self._grace_polls
+            )
+            if isinstance(outcome, ClaimGranted):
+                return outcome
+            if isinstance(outcome, ClaimLost):
+                return outcome
+            if self._now() >= deadline:
+                return ClaimLost(
+                    issue_number=issue_number,
+                    worker_id=self.worker_id,
+                    competitor="(lease renewal timed out)",
+                    reason="could not confirm the renewed lease before the poll timeout",
+                )
+            polls += 1
+            self._sleep(self.poll_interval)
 
     def announce_done(self, issue_number: int, pr_number: int, summary: str = "") -> None:
         body = f"/done {pr_number} {self.worker_id}"
@@ -174,14 +205,34 @@ class ClaimCoordinator:
 
     # -- evaluation --------------------------------------------------------
     def _evaluate(
-        self, issue_number: int, our_comment_id: int, seen_own_comment: bool
+        self,
+        issue_number: int,
+        our_comment_id: int,
+        *,
+        allow_fallback: bool = True,
     ) -> ClaimGranted | ClaimLost | None:
         comments = self.client.list_comments(self.owner, self.repo, issue_number)
-        now = self._now()
         if not any(comment.id == our_comment_id for comment in comments):
             return None
+        return self._evaluate_comments(
+            issue_number,
+            comments,
+            self._now(),
+            our_comment_id,
+            allow_fallback=allow_fallback,
+        )
 
+    def _evaluate_comments(
+        self,
+        issue_number: int,
+        comments: list[IssueComment],
+        now: datetime,
+        our_comment_id: int | None,
+        *,
+        allow_fallback: bool = True,
+    ) -> ClaimGranted | ClaimLost | None:
         lease = self._latest_bot_lease(comments)
+        bot_present = any(LEASE_RE.search(comment.body) for comment in comments)
         if lease is not None:
             lease_login, lease_until = lease
             if lease_until <= now:
@@ -202,8 +253,13 @@ class ClaimCoordinator:
                     reason="another worker holds a valid bot lease",
                 )
 
-        active_claims = self._active_claims(comments)
+        active_claims = self._active_claims(comments, now=now, claim_timeout=self.claim_timeout)
         if not active_claims:
+            return None
+        if bot_present and not allow_fallback:
+            # A referee bot exists but has not spoken yet: wait one or two polls
+            # before falling back to the deterministic rule, otherwise two
+            # workers can both believe they won while the bot is about to answer.
             return None
         earliest = min(active_claims, key=lambda comment: (_comment_time(comment), comment.id))
         if earliest.author.casefold() == self.login.casefold():
@@ -252,17 +308,37 @@ class ClaimCoordinator:
         return latest
 
     @staticmethod
-    def _active_claims(comments: list[IssueComment]) -> list[IssueComment]:
-        last_release = datetime.min.replace(tzinfo=timezone.utc)
+    def _active_claims(
+        comments: list[IssueComment],
+        *,
+        now: datetime | None = None,
+        claim_timeout: timedelta | None = None,
+    ) -> list[IssueComment]:
+        """Claims that are still live: after the last release and not expired.
+
+        Ordering uses the (timestamp, comment id) tuple so a /release posted in the
+        same second as a competitor's /claim still revokes the older claim (the
+        red-team report found the previous `>= last_release` comparison let a
+        same-second claim survive a release). Claims older than the lease TTL are
+        dropped, which fixes the 72h-expired-claim deadlock where a dead worker's
+        claim permanently blocked the issue.
+        """
+        current = now or utc_now()
+        timeout = claim_timeout or timedelta(hours=2)
+        release_key = (datetime.min.replace(tzinfo=timezone.utc), -1)
         for comment in comments:
             if RELEASE_LINE_RE.match(comment.first_line()):
-                last_release = max(last_release, _comment_time(comment))
+                release_key = max(release_key, (_comment_time(comment), comment.id))
         active: list[IssueComment] = []
         for comment in comments:
             if not CLAIM_LINE_RE.match(comment.first_line()):
                 continue
-            if _comment_time(comment) >= last_release:
-                active.append(comment)
+            comment_key = (_comment_time(comment), comment.id)
+            if comment_key <= release_key:
+                continue
+            if current - _comment_time(comment) > timeout:
+                continue  # stale claim from a dead worker: no deadlock
+            active.append(comment)
         return active
 
 
