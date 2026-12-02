@@ -126,6 +126,8 @@ def cmd_preflight(args) -> int:
         for raw in args.paths:
             files.append((raw, Path(raw).read_text(encoding="utf-8")))
         report = check_files(files, rule_set=rule_set)
+    if report.ok and not args.json:
+        print(f"preflight passed: {len(report.files_scanned)} file(s), {report.lines_scanned} line(s) scanned")
     return _print_report(report, as_json=args.json)
 
 

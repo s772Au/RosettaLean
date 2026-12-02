@@ -81,8 +81,12 @@ def cmd_extract(args) -> int:
 
 
 def cmd_validate(args) -> int:
+    path = getattr(args, "dag_flag", None) or getattr(args, "dag", None)
+    if not path:
+        print("validate requires a DAG path (positional or --dag)", file=sys.stderr)
+        return 1
     try:
-        dag = json.loads(Path(args.dag).read_text(encoding="utf-8"))
+        dag = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         print(f"cannot read DAG: {exc}", file=sys.stderr)
         return 2
@@ -239,7 +243,8 @@ def build_parser() -> argparse.ArgumentParser:
     extract.add_argument("--json", action="store_true")
 
     validate = sub.add_parser("validate", help="validate a DAG artifact")
-    validate.add_argument("dag")
+    validate.add_argument("dag", nargs="?", default=None)
+    validate.add_argument("--dag", dest="dag_flag", default=None)
 
     score = sub.add_parser("score", help="score contributors from the DAG and git history")
     score.add_argument("--dag", required=True)
