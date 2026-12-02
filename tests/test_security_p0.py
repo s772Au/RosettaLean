@@ -162,3 +162,17 @@ def test_quoted_diff_paths_are_unquoted() -> None:
     )
     patches = parse_diff(diff)
     assert patches[0].touched_paths == ["theorems/x/a b.lean"]
+
+
+def test_empty_new_protected_file_is_detected_without_hunks() -> None:
+    # git emits no ---/+++ headers for an empty new file; the diff --git fallback
+    # path is the only reason the protected-path policy can see it.
+    diff = (
+        "diff --git a/.github/workflows/empty.yml b/.github/workflows/empty.yml\n"
+        "new file mode 100644\n"
+        "index 0000000..e69de29\n"
+    )
+    patches = parse_diff(diff)
+    assert patches[0].touched_paths == [".github/workflows/empty.yml"]
+    violations = protected_file_violations(patches, [".github/**"], author_is_maintainer=False)
+    assert "protected_file" in {violation.rule for violation in violations}
