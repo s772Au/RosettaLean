@@ -593,6 +593,7 @@ class DockerSandbox:
         meta_lib_dir: str | Path | None = None,
         out_dir: str | Path,
         name: str | None = None,
+        allow_sorry: bool = False,
     ) -> list[str]:
         """Return the docker argv for in-container extraction probes."""
         cfg = self.config
@@ -608,6 +609,12 @@ class DockerSandbox:
             "ROSETTALEAN_MODE=extract",
             "-e",
             f"ROSETTALEAN_PROBES={json.dumps(list(probes), separators=(',', ':'))}",
+        ]
+        if allow_sorry:
+            # Only the kernel-type probe may elaborate an open_sorry base
+            # signature; this flag never relaxes head compilation or axiom audit.
+            argv += ["-e", "ROSETTALEAN_ALLOW_SORRY_EXTRACT=1"]
+        argv += [
             "-v",
             f"{repo}:/src:ro",
         ]
@@ -632,6 +639,7 @@ class DockerSandbox:
         *,
         meta_lib_dir: str | Path | None = None,
         seed_outputs: Mapping[str, str] | None = None,
+        allow_sorry: bool = False,
         timeout: float | None = None,
     ) -> "SandboxExtraction":
         """Run probe modules inside the network-disabled container.
@@ -663,7 +671,13 @@ class DockerSandbox:
                     os.chmod(child, 0o666)
             except OSError:
                 pass
-            argv = self.build_extract_argv(repo, list(probes), meta_lib_dir=meta_lib_dir, out_dir=out_dir)
+            argv = self.build_extract_argv(
+                repo,
+                list(probes),
+                meta_lib_dir=meta_lib_dir,
+                out_dir=out_dir,
+                allow_sorry=allow_sorry,
+            )
             started = time.monotonic()
             timeout_s = float(timeout if timeout is not None else self.config.timeout_seconds)
             returncode = 1
@@ -742,7 +756,11 @@ class DockerSandbox:
             + f'#rosettalean_type "{lean_name}" "/out/{out_name}"\n'
         )
         extraction = self.run_extraction(
-            repo_root, {probe_name: probe}, meta_lib_dir=meta_lib_dir, timeout=timeout
+            repo_root,
+            {probe_name: probe},
+            meta_lib_dir=meta_lib_dir,
+            allow_sorry=True,
+            timeout=timeout,
         )
         if not extraction.ok:
             raise SandboxError(

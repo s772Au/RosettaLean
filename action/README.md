@@ -266,3 +266,11 @@ network-denied container.
   VERIFY_ATTRIBUTION; linked Closes/Fixes/Resolves issue labels are read through the
   read-only API and joined into the RSI label scope.
 * RSI default labels are task:conjecture-rsi and task:refactor-compress.
+
+## Round-4 final close-out
+
+* Closing a [Prove-Sorry] task now works: the base signature may contain sorry
+  for the kernel-type probe, while the head is still rejected by static
+  admission and the axiom audit if sorry remains.
+* Companion .md documentation errors no longer trip the Lean preflight scanner;
+  protected-path checks still run for every file type.

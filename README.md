@@ -55,7 +55,7 @@ contribution scoring interact.
 
 ```bash
 python -m pip install -e ".[dev]"
-pytest                                  # 407 tests (406 on Windows without Lean)
+pytest                                  # 410 tests (409 on Windows without Lean)
 ```
 
 Local checks on a downstream repository:
@@ -233,7 +233,7 @@ the trajectory hash that links the proof to its generation evidence.
 ## Development
 
 ```bash
-pytest -q                 # 407 tests (406 on Windows without Lean); no network, no Docker
+pytest -q                 # 410 tests (409 on Windows without Lean); no network, no Docker
 cd lean_meta && lake build  # Lean 4.36.0 extractor build (verified under WSL2)
 docker build -f verifier/Dockerfile -t rosettalean/verifier:0.1.0 .
 ```
@@ -262,3 +262,14 @@ safe.directory via GIT_CONFIG_*; the Action chmods the restored .lake cache to a
 because lake exe cache get writes 0600 oleans; the Lean 4.36 backtick sorry warning is
 matched by the exact same pattern in entrypoint and sandbox; and the default sandbox
 memory limit is 8g for full import Mathlib.
+
+## Round-4 final close-out
+
+* Kernel type extraction sets ROSETTALEAN_ALLOW_SORRY_EXTRACT=1 only for the
+  type probe, so an open_sorry base signature (for example cauchy_schwarz.lean)
+  can be elaborated while head-side sorry remains blocked by preflight, compile
+  and axiom audit. The probe must still exit 0 and write /out/type_*.json.
+* preflight.check_patches scans only patches touching .lean files; a PR that
+  closes a theorem and updates its paired .md narrative (which may quote
+  sorry/axiom as history) is no longer falsely rejected. Path policy still
+  covers every changed file independently.

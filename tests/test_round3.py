@@ -319,3 +319,202 @@ def test_action_wires_verify_attribution_and_permissions() -> None:
     action = (ROOT / "action" / "action.yml").read_text(encoding="utf-8")
     assert "VERIFY_ATTRIBUTION: ${{ inputs.verify-attribution }}" in action
     assert "chmod -R a+rX .lake" in action
+
+
+def test_preflight_skips_non_lean_patches() -> None:
+    from rosettalean_verifier.diff import parse_diff
+    from rosettalean_verifier.preflight import check_patches
+
+    md_diff = (
+        "diff --git a/theorems/demo/cauchy_schwarz.md b/theorems/demo/cauchy_schwarz.md\n"
+        "--- a/theorems/demo/cauchy_schwarz.md\n"
+        "+++ b/theorems/demo/cauchy_schwarz.md\n"
+        "@@ -1 +1,3 @@\n"
+        " The proof was closed from a\n"
+        "+declaration uses " + BT + "sorry" + BT + " and it originally quoted axiom/sorryAx.\n"
+        "+The table below mentions axiom and sorry as history.\n"
+    )
+    lean_diff = (
+        "diff --git a/theorems/demo/cauchy_schwarz.lean b/theorems/demo/cauchy_schwarz.lean\n"
+        "--- a/theorems/demo/cauchy_schwarz.lean\n"
+        "+++ b/theorems/demo/cauchy_schwarz.lean\n"
+        "@@ -1 +1,2 @@\n"
+        " theorem cauchy : True := by\n"
+        "+  sorry\n"
+    )
+    md_report = check_patches(parse_diff(md_diff))
+    assert md_report.ok is True
+    assert md_report.violations == []
+    assert md_report.files_scanned == []
+    lean_report = check_patches(parse_diff(lean_diff))
+    assert lean_report.ok is False
+    assert any(violation.rule == "sorry" for violation in lean_report.violations)
+
+
+def test_kernel_type_signature_allows_sorry_source(tmp_path, monkeypatch) -> None:
+    sandbox_module = _sandbox_module()
+    config = sandbox_module.SandboxConfig(image="rosettalean/verifier:test")
+    sandbox = sandbox_module.DockerSandbox(config)
+    seen = {}
+
+    def fake_run_extraction(
+        self,
+        repo_root,
+        probes,
+        *,
+        meta_lib_dir=None,
+        seed_outputs=None,
+        allow_sorry=False,
+        timeout=None,
+    ):
+        seen["allow_sorry"] = allow_sorry
+        output_name = None
+        for text in probes.values():
+            marker = "/out/"
+            for token in text.split(marker):
+                candidate = token.split('"')[0]
+                if candidate.startswith("type_") and candidate.endswith(".json"):
+                    output_name = candidate
+        assert output_name is not None
+        return sandbox_module.SandboxExtraction(
+            ok=True,
+            report={"ok": True},
+            outputs={output_name: "{\"type\": {\"k\": \"const\", \"n\": \"Nat\"}}"},
+            stdout="declaration uses " + BT + "sorry" + BT,
+            stderr="",
+            duration_s=0.01,
+            error=None,
+            commands=[],
+        )
+
+    monkeypatch.setattr(sandbox_module.DockerSandbox, "run_extraction", fake_run_extraction)
+    source = (
+        "import Mathlib\n"
+        "namespace OpenPolymath.SeedInequalities\n"
+        "theorem cauchy_schwarz_two (a b c d : ℚ) : True := by sorry\n"
+        "end OpenPolymath.SeedInequalities\n"
+    )
+    signature = sandbox.kernel_type_signature(
+        tmp_path,
+        "theorems/demo/cauchy_schwarz.lean",
+        source,
+        "OpenPolymath.SeedInequalities.cauchy_schwarz_two",
+    )
+    assert seen["allow_sorry"] is True
+    assert signature == {"k": "const", "n": "Nat"}
+
+
+def _cauchy_doc(status: str, body_extra: str = "") -> str:
+    return (
+        "---\n"
+        'schema_version: "1.0"\n'
+        "id: openpolymath.seed_inequalities.cauchy_schwarz\n"
+        'title: "Cauchy-Schwarz (two variables)"\n'
+        "domain: seed_inequalities\n"
+        "lean_file: theorems/seed_inequalities/cauchy_schwarz.lean\n"
+        f"status: {status}\n"
+        'source_ref: "Cauchy, 1821"\n'
+        "dependencies: []\n"
+        "contributors:\n"
+        "  - name: Ada Lovelace\n"
+        "    score: 100.0\n"
+        'joint_attribution: "The OpenPolymath Collaboration"\n'
+        'trajectory_hash: "' + ('""' if status == "open_sorry" else "sha256:" + "0" * 64) + '"\n'
+        'dag_hash: ""\n'
+        'created_at: "2026-01-01T00:00:00Z"\n'
+        'updated_at: "2026-01-01T00:00:00Z"\n'
+        "---\n\n# Cauchy-Schwarz\n\n" + body_extra + "\n"
+    )
+
+
+def test_closing_cauchy_schwarz_passes_full_admission_with_md_edit(tmp_path, monkeypatch) -> None:
+    from rosettalean_verifier.admission import run_admission
+    from helpers import LEAN_MODULE_PROVED, commit_all, init_git_repo, manifest_text, unified_diff, write_repo
+
+    lean_path = "theorems/seed_inequalities/cauchy_schwarz.lean"
+    doc_path = "theorems/seed_inequalities/cauchy_schwarz.md"
+    base_lean = (
+        "import Mathlib\n"
+        "namespace OpenPolymath.SeedInequalities\n"
+        "theorem cauchy_schwarz_two (a b c d : ℚ) : True := by\n"
+        "  sorry\n"
+        "end OpenPolymath.SeedInequalities\n"
+    )
+    head_lean = (
+        "import Mathlib\n"
+        "namespace OpenPolymath.SeedInequalities\n"
+        "theorem cauchy_schwarz_two (a b c d : ℚ) : True := by\n"
+        "  exact True.intro\n"
+        "end OpenPolymath.SeedInequalities\n"
+    )
+    root = write_repo(
+        tmp_path / "repo",
+        {
+            lean_path: base_lean,
+            doc_path: _cauchy_doc("open_sorry", "The base file was an open seed; the PR closes it."),
+            "lakefile.toml": 'name = "openpolymath"\n',
+        },
+        manifest=manifest_text(),
+    )
+    init_git_repo(root)
+    base = commit_all(root, "open seed with sorry")
+    (root / lean_path).write_text(head_lean, encoding="utf-8")
+    (root / doc_path).write_text(
+        _cauchy_doc(
+            "verified",
+            "The closure removes the historical " + BT + "sorry" + BT + " marker; "
+            "axiom and sorryAx are mentioned only as history in this narrative table.",
+        ),
+        encoding="utf-8",
+    )
+    commit_all(root, "close cauchy_schwarz")
+    diff_text = unified_diff(lean_path, base_lean, head_lean) + unified_diff(
+        doc_path,
+        _cauchy_doc("open_sorry", "The base file was an open seed; the PR closes it."),
+        (root / doc_path).read_text(encoding="utf-8"),
+    )
+
+    class FakeDocker:
+        network_enforced = True
+
+        def available(self) -> bool:
+            return True
+
+        def kernel_type_signature(self, repo_root, relative, source, name, *, meta_lib_dir=None, timeout=None):
+            return {"k": "const", "n": "True"}
+
+        def compile(self, repo_root, files, *, timeout=None, axiom_targets=None):
+            return _sandbox_module().CompileResult(
+                ok=True,
+                exit_code=0,
+                stdout="",
+                stderr="",
+                duration_s=0.01,
+                diagnostics=[],
+                backend="fake-docker",
+                network_enforced=True,
+            )
+
+    import rosettalean_meta.driver as meta_driver
+
+    def no_meta():
+        raise meta_driver.LeanMetaUnavailable("lake is not installed")
+
+    monkeypatch.setattr(meta_driver, "ensure_lean_meta", no_meta)
+    report = run_admission(
+        root,
+        manifest_path=root / "rosettalean.toml",
+        diff_text=diff_text,
+        base_rev=base,
+        changed_files=[lean_path, doc_path],
+        strict=True,
+        compiler=FakeDocker(),
+        require_kernel_types=True,
+    )
+    assert report.ok is True, report.render()
+    kernel = report.stage("kernel_check")
+    assert kernel is not None
+    assert kernel.details["kernel_types"] == "checked"
+    preflight = report.stage("preflight")
+    assert preflight is not None
+    assert not any(v.rule == "sorry" for v in preflight.violations)

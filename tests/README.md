@@ -5,7 +5,7 @@ Docker and without a Lean toolchain** (the Lean build test skips itself when `la
 is absent).
 
 ```bash
-pytest -q                 # 407 tests, ~46s in WSL; 406 on Windows (Lean build test skipped)
+pytest -q                 # 410 tests, ~46s in WSL; 409 on Windows (Lean build test skipped)
 pytest tests/test_preflight.py -q -k forbidden
 ```
 

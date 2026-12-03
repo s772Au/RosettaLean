@@ -102,3 +102,12 @@ binary `.lean` blobs and path traversal; mode-only/empty-file diffs keep their
 * SandboxConfig default memory_limit is 8g; /opt/rosettalean_meta ships prebuilt
   RosettaLeanMeta, and /deps/lean_meta is only mounted when the host supplies a
   prebuilt library.
+
+## Round-4 final close-out
+
+* DockerSandbox.run_extraction accepts allow_sorry; kernel_type_signature sets
+  it and forwards ROSETTALEAN_ALLOW_SORRY_EXTRACT=1. The entrypoint treats sorry
+  warnings as non-fatal only under that flag and only when a type_*.json output
+  exists. Compile mode is unchanged and still fails closed on sorry.
+* preflight.check_patches skips non-.lean FilePatch objects; protected-path and
+  symlink policy remain independent of source scanning.

@@ -388,12 +388,22 @@ def main(argv: list[str]) -> int:
             result["file"] = rel
             results.append(result)
             ok = ok and result["exit_code"] == 0
+        allow_sorry = os.environ.get("ROSETTALEAN_ALLOW_SORRY_EXTRACT") == "1"
         sorry_warnings = _scan_sorry(results)
-        if sorry_warnings:
+        # A kernel-type probe must elaborate an open_sorry base signature; the
+        # resulting type JSON is still parsed by the caller, while head-side sorry
+        # is rejected by preflight/compile/axiom audit. DAG probes never set this.
+        if sorry_warnings and not allow_sorry:
             ok = False
         outputs_available = os.path.isdir(OUT_DIR) and os.listdir(OUT_DIR)
         if not outputs_available:
             ok = False
+        if allow_sorry and outputs_available:
+            type_outputs = [
+                name for name in os.listdir(OUT_DIR) if name.startswith("type_") and name.endswith(".json")
+            ]
+            if not type_outputs:
+                ok = False
         return _emit_report(
             {
                 "ok": ok,

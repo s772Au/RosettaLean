@@ -220,6 +220,11 @@ def check_patches(
     rules = rule_set or RuleSet()
     report = PreflightReport()
     for patch in patches:
+        # Only Lean sources are scanned for code-level rules. Narrative .md edits in
+        # the same PR may legitimately quote sorry/axiom; path policy is enforced
+        # independently by stage_path_policy for every file type.
+        if not any((touched or "").endswith(".lean") for touched in patch.touched_paths):
+            continue
         path = patch.new_path or patch.old_path or patch.display_path
         local_rules = rule_set_for_path(path) if rule_set_for_path is not None else rules
         for touched in patch.touched_paths:
