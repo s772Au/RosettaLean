@@ -93,6 +93,11 @@ ISSUE_FORM_HEADINGS = {
     "natural-language statement": "statement",
     "natural language statement": "statement",
     "statement": "statement",
+    "target theorem name": "lean_name",
+    "target theorem": "lean_name",
+    "target theorem statement": "statement",
+    "proposed theorem statement": "statement",
+    "proposed statement": "statement",
     "source reference": "source_ref",
     "source_ref": "source_ref",
     "source": "source_ref",
@@ -531,6 +536,15 @@ class WorkerRunner:
             author_email=self._identity_email(login),
         )
 
+        from rosettalean_verifier.sandbox import DockerSandbox
+
+        extraction_sandbox = (
+            verifier_compiler
+            if verifier_compiler is not None
+            and isinstance(verifier_compiler, DockerSandbox)
+            and verifier_compiler.network_enforced
+            else None
+        )
         extraction = extract_artifacts(
             root=repo.path,
             lean_file=lean_file,
@@ -538,6 +552,7 @@ class WorkerRunner:
             backend=self.extractor_backend,
             theorems_root=manifest.theorems_root,
             toolchain=manifest.toolchain,
+            sandbox=extraction_sandbox,
         )
         dag = extraction.dag
         dag_hash = canonical_dag_hash(dag)
@@ -603,6 +618,11 @@ class WorkerRunner:
 
         diff_text = repo.diff(base_rev)
         changed = repo.changed_files(base_rev)
+        from rosettalean_verifier.sandbox import DockerSandbox
+
+        require_semantic_types = verifier_compiler is not None and isinstance(
+            verifier_compiler, DockerSandbox
+        )
         report = run_admission(
             repo.path,
             manifest_path=repo.path / "rosettalean.toml",
@@ -614,6 +634,7 @@ class WorkerRunner:
             strict=False,
             compiler_preference=self.config.worker.verifier_backend,
             compiler=verifier_compiler,
+            require_kernel_types=require_semantic_types,
         )
         if not report.ok:
             details = "; ".join(

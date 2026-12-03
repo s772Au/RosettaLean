@@ -19,6 +19,7 @@ node_modules/
 # Lean / Lake build artefacts
 .lake/
 lake-packages/
+lean_meta/lake-manifest.json
 *.olean
 *.ilean
 *.trace

@@ -141,3 +141,17 @@ rosettalean-meta validate --dag dag/y.json
 rosettalean-meta rsi --dag dag/y.json --base-dag dag/y-base.json \
     --base-status verified --anchor-file anchors.json --config rosettalean.toml
 ```
+
+## Contract v1.1 changes
+
+* Proof tree extraction strips outer lam/letE/mdata binders before walking the application
+  spine. Without it, universally quantified or let-style proofs produced empty children;
+  with it, real proofs such as amgm_two yield non-empty structural subtrees.
+* The RSI module exposes the frozen metric name ast_statement_ratio (statement share per
+  node) alongside compression_metric, and evaluate_rsi accepts applies_to_labels/labels so
+  out-of-scope PRs get informational gate results instead of violations.
+* Scoring uses one 0-100 scale with two decimals and a fixed total_budget: the root theorem
+  author keeps a guaranteed backbone floor (root_backbone_floor), root proofs are exempt
+  from the bloat penalty, and same-author helper lemmas aggregate with diminishing
+  marginal returns (helper_marginal_decay). Five medium helpers can no longer take almost
+  all of the root author credit.

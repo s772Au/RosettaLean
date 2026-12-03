@@ -87,11 +87,13 @@ def test_scoring_orders_contributors_by_weighted_metrics() -> None:
     }
     result = score_dag(SYNTHETIC_DAG, authorship, joint_attribution="The Collaboration")
     names = [contributor.name for contributor in result.contributors]
-    assert names[0] == "Grace"
+    # v1.1 backbone protection: the root theorem's author keeps the dominant share
+    # even when a compact helper compresses well and a bloated helper is large.
+    assert names[0] == "Ada"
     scores = {contributor.name: contributor.score for contributor in result.contributors}
-    assert scores["Grace"] > scores["Ada"]
+    assert scores["Ada"] >= 50.0
     # the bloated proof earns no compression credit, so volume cannot buy rank
-    assert scores["Mallory"] <= scores["Ada"]
+    assert scores["Grace"] > scores["Mallory"]
     assert result.node_scores["A.compact"] > 0
 
 
@@ -268,7 +270,8 @@ def test_contributor_block_rendering() -> None:
     block = render_contributor_block(result)
     assert block.startswith("## Contributors")
     assert "The Collaboration" in block
-    assert block.index("Grace") < block.index("Ada")
+    # root backbone author first, joint attribution last
+    assert block.index("Ada") < block.index("Grace")
     assert result.frontmatter_contributors()[0]["score"] > 0
 
 

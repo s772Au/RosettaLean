@@ -29,6 +29,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -512,6 +513,20 @@ def parse_diagnostics(output: str, *, default_file: str = "<unknown>") -> list[D
     return found
 
 
+@dataclass
+class SandboxExtraction:
+    """Result of an in-container probe run."""
+
+    ok: bool
+    report: dict[str, Any]
+    outputs: dict[str, str]
+    stdout: str
+    stderr: str
+    duration_s: float
+    error: str | None = None
+    commands: list[list[str]] = field(default_factory=list)
+
+
 class DockerSandbox:
     """Authoritative sandbox: read-only mounts, no network, rlimits."""
 
@@ -539,6 +554,247 @@ class DockerSandbox:
                 except (OSError, subprocess.SubprocessError):
                     self._available = False
         return bool(self._available)
+
+    def _sandbox_flags(self) -> list[str]:
+        cfg = self.config
+        flags = [
+            "--network=none",
+            f"--memory={cfg.memory_limit}",
+            f"--memory-swap={cfg.memory_limit}",
+            f"--cpus={cfg.cpu_limit}",
+            f"--pids-limit={cfg.pids_limit}",
+            "--read-only",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges",
+            f"--user={cfg.user}",
+            "--init",
+            "-e",
+            "HOME=/tmp",
+            "-e",
+            "LEAN_ABORT_ON_PANIC=1",
+            "-e",
+            "LEAN_NUM_THREADS=1",
+            f"--tmpfs=/tmp:rw,noexec,nosuid,size={cfg.tmp_size},mode=1777",
+            f"--tmpfs=/work:rw,exec,nosuid,size={cfg.work_size},mode=1777",
+        ]
+        return flags
+
+    def build_extract_argv(
+        self,
+        repo_root: str | Path,
+        probes: Sequence[str],
+        *,
+        meta_lib_dir: str | Path,
+        out_dir: str | Path,
+        name: str | None = None,
+    ) -> list[str]:
+        """Return the docker argv for in-container extraction probes."""
+        cfg = self.config
+        repo = str(Path(repo_root).resolve())
+        meta_lib = str(Path(meta_lib_dir).resolve())
+        out = str(Path(out_dir).resolve())
+        argv = [self.config.docker_bin, "run", "--rm"]
+        if name:
+            argv += ["--name", name]
+        argv += self._sandbox_flags()
+        argv += [
+            "-e",
+            "ROSETTALEAN_MODE=extract",
+            "-e",
+            f"ROSETTALEAN_PROBES={json.dumps(list(probes), separators=(',', ':'))}",
+            "-v",
+            f"{repo}:/src:ro",
+            "-v",
+            f"{meta_lib}:/deps/lean_meta:ro",
+            "-v",
+            f"{out}:/out:rw",
+        ]
+        packages = Path(repo) / ".lake" / "packages"
+        if packages.is_dir():
+            argv += ["-v", f"{packages}:/deps/packages:ro"]
+        build = Path(repo) / ".lake" / "build"
+        if build.is_dir():
+            argv += ["-v", f"{build}:/deps/build:ro"]
+        argv += [cfg.image]
+        return argv
+
+    def run_extraction(
+        self,
+        repo_root: str | Path,
+        probes: Mapping[str, str],
+        *,
+        meta_lib_dir: str | Path,
+        seed_outputs: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> "SandboxExtraction":
+        """Run probe modules inside the network-disabled container.
+
+        The probes are written into the host checkout (never executed there), the
+        container copies the tree, elaborates the probes with the read-only
+        RosettaLeanMeta library mounted at /deps/lean_meta, and the JSON artifacts
+        land in a writable /out mount that is read back afterwards.
+        """
+        if not self.available():
+            raise SandboxUnavailable(
+                f"docker backend unavailable (binary={self.config.docker_bin!r}, image={self.config.image!r})"
+            )
+        repo = Path(repo_root).resolve()
+        out_dir = Path(tempfile.mkdtemp(prefix="rosettalean-out-"))
+        written: list[Path] = []
+        try:
+            for name, content in (seed_outputs or {}).items():
+                target = out_dir / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(content, encoding="utf-8")
+            for relative, content in probes.items():
+                target = repo / relative
+                target.write_text(content, encoding="utf-8")
+                written.append(target)
+            try:
+                os.chmod(out_dir, 0o777)
+                for child in out_dir.iterdir():
+                    os.chmod(child, 0o666)
+            except OSError:
+                pass
+            argv = self.build_extract_argv(repo, list(probes), meta_lib_dir=meta_lib_dir, out_dir=out_dir)
+            started = time.monotonic()
+            timeout_s = float(timeout if timeout is not None else self.config.timeout_seconds)
+            returncode = 1
+            timed_out = False
+            try:
+                proc = subprocess.run(
+                    argv, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout_s
+                )
+                stdout, stderr, returncode = proc.stdout, proc.stderr, proc.returncode
+            except subprocess.TimeoutExpired as exc:
+                stdout = exc.stdout or ""
+                stderr = exc.stderr or ""
+                if isinstance(stdout, bytes):
+                    stdout = stdout.decode("utf-8", "replace")
+                if isinstance(stderr, bytes):
+                    stderr = stderr.decode("utf-8", "replace")
+                timed_out = True
+            duration = time.monotonic() - started
+            report = _extract_report(stdout) or {}
+            outputs: dict[str, str] = {}
+            for child in sorted(out_dir.iterdir()):
+                if child.is_file():
+                    try:
+                        outputs[child.name] = child.read_text(encoding="utf-8")
+                    except (OSError, UnicodeDecodeError):
+                        continue
+            ok = bool(report.get("ok")) and not timed_out and returncode == 0
+            error = None
+            if timed_out:
+                error = f"extraction timed out after {timeout_s:g}s"
+            elif not report:
+                error = "sandbox produced no structured report"
+            elif not report.get("ok"):
+                error = str(report.get("error") or "probe execution failed")
+            return SandboxExtraction(
+                ok=bool(ok),
+                report=report,
+                outputs=outputs,
+                stdout=stdout,
+                stderr=stderr,
+                duration_s=duration,
+                error=error,
+                commands=[argv],
+            )
+        finally:
+            for path in written:
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+            shutil.rmtree(out_dir, ignore_errors=True)
+
+    def kernel_type_signature(
+        self,
+        repo_root: str | Path,
+        lean_file: str,
+        source_text: str,
+        lean_name: str,
+        *,
+        meta_lib_dir: str | Path,
+        timeout: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Kernel-level elaborated type of a declaration, computed inside Docker."""
+        digest = hashlib.sha256((str(lean_file) + lean_name + source_text).encode("utf-8")).hexdigest()[:12]
+        probe_name = f"_RosettaLeanTypeProbe_{digest}.lean"
+        out_name = f"type_{digest}.json"
+        probe = (
+            "import RosettaLeanMeta\n"
+            + source_text.rstrip("\n")
+            + "\n\n"
+            + f'#rosettalean_type "{lean_name}" "/out/{out_name}"\n'
+        )
+        extraction = self.run_extraction(
+            repo_root, {probe_name: probe}, meta_lib_dir=meta_lib_dir, timeout=timeout
+        )
+        if not extraction.ok:
+            raise SandboxError(
+                "in-sandbox kernel type extraction failed: "
+                + (extraction.error or "")
+                + "\n"
+                + _probe_outputs(extraction)[-3000:]
+            )
+        payload = extraction.outputs.get(out_name)
+        if not payload:
+            return None
+        data = json.loads(payload)
+        return data.get("type", data) if isinstance(data, dict) else None
+
+    def extract_dag_tree(
+        self,
+        repo_root: str | Path,
+        lean_file: str,
+        source_text: str,
+        lean_name: str,
+        local_names: Sequence[str],
+        *,
+        meta_lib_dir: str | Path,
+        timeout: float | None = None,
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        """Extract #rosettalean_dag and #rosettalean_tree artifacts inside Docker."""
+        digest = hashlib.sha256((str(lean_file) + lean_name + source_text).encode("utf-8")).hexdigest()[:12]
+        probe_name = f"_RosettaLeanExtractProbe_{digest}.lean"
+        dag_name = f"dag_{digest}.json"
+        tree_name = f"tree_{digest}.json"
+        locals_name = f"locals_{digest}.txt"
+        probe = (
+            "import RosettaLeanMeta\n"
+            + source_text.rstrip("\n")
+            + "\n\n"
+            + f'#rosettalean_dag "{lean_name}" "/out/{dag_name}" "/out/{locals_name}"\n'
+            + f'#rosettalean_tree "{lean_name}" "/out/{tree_name}"\n'
+        )
+        extraction = self.run_extraction(
+            repo_root,
+            {probe_name: probe},
+            seed_outputs={locals_name: "\n".join(local_names) + "\n"},
+            meta_lib_dir=meta_lib_dir,
+            timeout=timeout,
+        )
+        if not extraction.ok:
+            raise SandboxError(
+                "in-sandbox DAG extraction failed: "
+                + (extraction.error or "")
+                + "\n"
+                + _probe_outputs(extraction)[-3000:]
+            )
+        dag_text = extraction.outputs.get(dag_name)
+        if not dag_text:
+            raise SandboxError("in-sandbox DAG extraction produced no dag.json")
+        dag = json.loads(dag_text)
+        tree = None
+        tree_text = extraction.outputs.get(tree_name)
+        if tree_text:
+            try:
+                tree = json.loads(tree_text)
+            except json.JSONDecodeError:
+                tree = None
+        return dag, tree
 
     def build_argv(
         self,
@@ -584,14 +840,20 @@ class DockerSandbox:
             # Mount the restored Mathlib build cache read-only so the
             # network-disabled container never has to rebuild it.
             base += ["-v", f"{packages}:/deps/packages:ro"]
+        build = Path(repo) / ".lake" / "build"
+        if build.is_dir():
+            # Repository-local oleans for imports; mounted instead of copied so
+            # the 2GB work tmpfs cannot be exhausted by the build cache.
+            base += ["-v", f"{build}:/deps/build:ro"]
         base += [
-            f"--tmpfs=/tmp:rw,noexec,nosuid,size={cfg.tmp_size}",
-            f"--tmpfs=/work:rw,exec,nosuid,size={cfg.work_size}",
+            f"--tmpfs=/tmp:rw,noexec,nosuid,size={cfg.tmp_size},mode=1777",
+            f"--tmpfs=/work:rw,exec,nosuid,size={cfg.work_size},mode=1777",
             "-v",
             f"{repo}:/src:ro",
             cfg.image,
-            "/usr/local/bin/rosettalean-entrypoint",
         ]
+        # The image declares the entrypoint itself; passing it again would become
+        # argv[1] and the container would try to "compile" the Python script as Lean.
         base += list(files)
         return base
 
@@ -694,6 +956,14 @@ class DockerSandbox:
             axiom_entries=[],
             axiom_problems=["sandbox produced no structured report; axiom audit unavailable"] if axiom_targets else [],
         )
+
+
+def _probe_outputs(extraction: "SandboxExtraction") -> str:
+    chunks: list[str] = []
+    results = extraction.report.get("results", []) if isinstance(extraction.report, dict) else []
+    for item in results:
+        chunks.append(str(item.get("stderr") or item.get("stdout") or ""))
+    return "\n".join(chunk for chunk in chunks if chunk)
 
 
 def _extract_report(stdout: str) -> dict | None:

@@ -64,6 +64,13 @@ class AttributionConfig:
     # credit instead of zero.
     trivial_fold_factor: float = 0.0
     trivial_identity_policy: str = "fold"  # fold | reject
+    # P1-4: the root theorem's structural backbone keeps a guaranteed share of the
+    # budget, and helpers added by the same author are aggregated with diminishing
+    # marginal returns instead of summing linearly (five medium helpers could
+    # otherwise take ~95% of the root author's credit).
+    root_backbone_floor: float = 1.0
+    root_bloat_exempt: bool = True
+    helper_marginal_decay: float = 0.10
 
     def __post_init__(self) -> None:
         total = sum(float(self.weights.get(key, 0.0)) for key in DEFAULT_WEIGHTS)
@@ -98,6 +105,9 @@ class AttributionConfig:
             "trivial_statement_max": self.trivial_statement_max,
             "trivial_fold_factor": self.trivial_fold_factor,
             "trivial_identity_policy": self.trivial_identity_policy,
+            "root_backbone_floor": self.root_backbone_floor,
+            "root_bloat_exempt": self.root_bloat_exempt,
+            "helper_marginal_decay": self.helper_marginal_decay,
         }
 
 
@@ -249,7 +259,12 @@ def score_dag(
             compression_raw = 0.0
         else:
             bloat = proof_size > cfg.bloat_ratio * max(1, statement_size) and proof_size > 30
-            compression_raw = 0.0 if bloat else max(0.0, math.log((statement_size + 1) / (proof_size + 1)))
+            # The root theorem aggregates the whole proof; penalising its size as
+            # "bloat" would hand the entire score to the helper lemmas it invokes.
+            root_bloat_exempt = cfg.root_bloat_exempt and node_id in roots
+            compression_raw = 0.0 if (bloat and not root_bloat_exempt) else max(
+                0.0, math.log((statement_size + 1) / (proof_size + 1))
+            )
         compression = min(1.0, compression_raw / math.log(2.0)) if compression_raw else 0.0
         depth = subtree.get(node_id, 1) / max_subtree if max_subtree else 0.0
         reuse = math.log1p(int(node.get("fanout", 0))) / math.log1p(max_fanout) if max_fanout else 0.0
@@ -260,6 +275,8 @@ def score_dag(
             + cfg.weights["depth"] * depth
             + cfg.weights["reuse"] * reuse
         )
+        if node_id in roots:
+            value = max(value, cfg.root_backbone_floor)
         if is_trivial_wrapper(node_id):
             if cfg.trivial_identity_policy == "reject":
                 value = 0.0
@@ -285,11 +302,26 @@ def score_dag(
                 )
                 contributor_map[author_id] = contributor
             weight = node_score * float(share.get("share", 1.0))
-            contributor.score += weight
             contributor.contributions.append({"declaration": node_id, "weight": weight})
 
     if not contributor_map:
         raise ScoringError("no node in the DAG could be attributed to a contributor")
+
+    # P1-4: aggregate each author's nodes with diminishing marginal returns. The
+    # root contribution is always paid in full; additional declarations from the
+    # same author in the same target proof keep only decay^i of their raw weight,
+    # so "split into five helpers" cannot multiply one author's net credit.
+    for contributor in contributor_map.values():
+        ordered_contributions = sorted(
+            contributor.contributions,
+            key=lambda item: (-float(item["weight"]), str(item["declaration"])),
+        )
+        total = 0.0
+        for index, item in enumerate(ordered_contributions):
+            factor = 1.0 if index == 0 else max(0.0, float(cfg.helper_marginal_decay)) ** index
+            item["weight"] = float(item["weight"]) * factor
+            total += item["weight"]
+        contributor.score = total
 
     contributors = list(contributor_map.values())
     raw_total = sum(contributor.score for contributor in contributors)

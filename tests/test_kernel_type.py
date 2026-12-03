@@ -171,3 +171,56 @@ def test_missing_type_provider_is_recorded_as_unavailable(tmp_path) -> None:
     kernel = report.stage("kernel_check")
     assert kernel is not None
     assert kernel.details["kernel_types"] == "unavailable"
+
+
+def test_sandbox_type_provider_is_used_and_mismatch_is_detected(tmp_path, monkeypatch) -> None:
+    import rosettalean_meta.driver as meta_driver
+
+    from helpers import LEAN_MODULE, LEAN_MODULE_PROVED, commit_all, init_git_repo, manifest_text, write_repo
+
+    class DockerLikeCompiler:
+        network_enforced = True
+
+        def available(self) -> bool:
+            return True
+
+        def kernel_type_signature(self, repo_root, relative, source, name, *, meta_lib_dir):
+            return type_for("sorry" not in source)
+
+        def compile(self, repo_root, files, *, timeout=None, axiom_targets=None):
+            return CompileResult(
+                ok=True, exit_code=0, stdout="", stderr="", duration_s=0.01,
+                diagnostics=[], backend="docker-like", network_enforced=True,
+            )
+
+    monkeypatch.setattr(meta_driver, "ensure_lean_meta", lambda: tmp_path / "meta-lib")
+    repo = write_repo(
+        tmp_path / "repo",
+        {"theorems/number_theory/primes.lean": LEAN_MODULE},
+        manifest=manifest_text(),
+    )
+    init_git_repo(repo)
+    commit_all(repo, "base statement")
+    repo.joinpath("theorems/number_theory/primes.lean").write_text(LEAN_MODULE_PROVED, encoding="utf-8")
+    manifest = Manifest.load(repo / "rosettalean.toml")
+    pipeline = AdmissionPipeline(
+        AdmissionContext(
+            root=repo.resolve(),
+            manifest=manifest,
+            diff_text=unified_diff(
+                "theorems/number_theory/primes.lean",
+                LEAN_MODULE,
+                LEAN_MODULE_PROVED,
+            ),
+            base_rev="HEAD",
+            changed_files=["theorems/number_theory/primes.lean"],
+            strict=False,
+            compiler=DockerLikeCompiler(),
+            require_kernel_types=True,
+        )
+    )
+    report = pipeline.run()
+    kernel = report.stage("kernel_check")
+    assert kernel is not None
+    assert kernel.details["kernel_types"] == "checked"
+    assert any(v.rule == "kernel_type_mismatch" for v in kernel.violations)

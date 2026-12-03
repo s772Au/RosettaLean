@@ -65,6 +65,13 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--maintainer", action="store_true", help="treat the author as a maintainer")
     pr.add_argument("--skip-compile", action="store_true")
     pr.add_argument("--allow-local-sandbox", action="store_true", help="accept the non-isolated local backend (dev only)")
+    pr.add_argument(
+        "--no-require-kernel-types",
+        dest="require_kernel_types",
+        action="store_false",
+        default=True,
+        help="skip the sandboxed kernel-level type audit (development only)",
+    )
     pr.add_argument("--json", action="store_true")
 
     verify = sub.add_parser("verify", help="compile Lean files in the sandbox")
@@ -168,6 +175,11 @@ def cmd_pr(args) -> int:
         author_is_maintainer=args.maintainer,
         strict=not args.allow_local_sandbox,
         skip_compile=args.skip_compile,
+        require_kernel_types=bool(
+            getattr(args, "require_kernel_types", True)
+            and not args.skip_compile
+            and not args.allow_local_sandbox
+        ),
     )
     if args.json:
         print(report.to_json())

@@ -156,6 +156,22 @@ def _reliability_rules() -> tuple[Rule, ...]:
             matcher="decl_keyword",
             patterns=("builtin_initialize",),
         ),
+        Rule(
+            id="dbg_trace",
+            category="code_execution",
+            message="'dbg_trace' evaluates debug terms during elaboration",
+            remediation="Remove debug tracing from theorem files.",
+            matcher="ident_exact",
+            patterns=("dbg_trace",),
+        ),
+        Rule(
+            id="resource_bomb_option",
+            category="code_execution",
+            message="compiler resource-limit options can hang or exhaust the verifier",
+            remediation="Do not set maxRecDepth/maxHeartbeats/maxSynthDepth in theorem files.",
+            matcher="ident_exact",
+            patterns=("maxRecDepth", "maxHeartbeats", "maxSynthDepth"),
+        ),
     )
 
 
@@ -260,6 +276,14 @@ def _declaration_injection_rules() -> tuple[Rule, ...]:
             matcher="decl_keyword",
             patterns=("attribute",),
         ),
+        Rule(
+            id="instance_declaration",
+            category="declaration_hazard",
+            message="instance declarations in the theorem corpus can hijack typeclass resolution and change what a statement means",
+            remediation="Prove the result without registering local/scoped instances; instances belong to supporting libraries, not theorem modules.",
+            matcher="decl_keyword",
+            patterns=("instance",),
+        ),
     )
 
 
@@ -340,11 +364,18 @@ FORBIDDEN_ATTRIBUTES = frozenset(
         "term_elab",
         "tactic",
         "init",
+        "builtin_init",
+        "builtin_command_elab",
+        "builtin_term_elab",
+        "builtin_tactic",
+        "builtin_simproc",
+        "builtin_dsimproc",
         "macro",
         "elab",
         "implemented_by",
         "extern",
         "csimp",
+        "instance",
     }
 )
 
@@ -358,6 +389,9 @@ SHADOWED_BASE_NAMES = frozenset(
     """
     Nat Int Bool Char String List Option Array Prop Type Sort Quot Eq And Or Not
     True False HEq Subtype Sigma Fin Float UInt8 UInt16 UInt32 UInt64 USize
+    Real ℝ Rat ℚ Complex ℂ LE LT GE GT Preorder PartialOrder LinearOrder
+    BEq OfNat Add Mul Pow Sub Div Neg Inv Zero One HAdd HMul HPow HSub HDiv
+    Sup Inf Finset Set Function Decidable Inhabited Nonempty
     """.split()
 )
 
@@ -449,10 +483,29 @@ def structural_hazards(
                     )
                 )
 
+    resource_options = {"maxRecDepth", "maxHeartbeats", "maxSynthDepth"}
     index = 0
     length = len(tokens)
     while index < length:
         token = tokens[index]
+        if token.kind == "ident" and normalize_identifier(token.value) == "set_option":
+            cursor = index + 1
+            # set_option <option> <value>; inline options may appear as "--option value"
+            while cursor < length and tokens[cursor].kind in ("ident", "str", "num"):
+                option = normalize_identifier(tokens[cursor].value).lstrip("-")
+                if option in resource_options:
+                    hazards.append(
+                        Hazard(
+                            rule="resource_bomb_option",
+                            category="code_execution",
+                            message=f"compiler resource-limit option {option!r} can hang or exhaust the verifier",
+                            remediation="Remove resource-limit overrides from theorem files.",
+                            token=tokens[cursor],
+                        )
+                    )
+                break
+            index = cursor + 1
+            continue
         if token.kind == "ident" and normalize_identifier(token.value) == "import":
             cursor = index + 1
             while cursor < length and tokens[cursor].kind == "ident":

@@ -86,3 +86,15 @@ def test_extract_artifacts_source_backend_does_not_need_lake(tmp_path, monkeypat
 def test_cache_root_can_be_overridden(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(driver, "CACHE_ROOT", tmp_path / "cache")
     assert driver.CACHE_ROOT == tmp_path / "cache"
+
+
+def test_trusted_host_env_scrubs_tokens_and_proxies(monkeypatch) -> None:
+    monkeypatch.setenv("ROSETTALEAN_GITHUB_TOKEN", "ghp_secret")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk_secret")
+    monkeypatch.setenv("HTTP_PROXY", "http://proxy.invalid:9")
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.invalid:9")
+    env = driver._trusted_env()
+    assert "ROSETTALEAN_GITHUB_TOKEN" not in env
+    assert "OPENAI_API_KEY" not in env
+    assert "HTTP_PROXY" not in env
+    assert "HTTPS_PROXY" not in env

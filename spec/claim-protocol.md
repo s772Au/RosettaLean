@@ -104,3 +104,18 @@ A referee bot is optional but recommended. It MUST:
 The worker's deterministic fallback means a bot outage degrades coordination quality but
 never correctness: two simultaneous workers can still collide, in which case the PR whose
 claim timestamp was later is closed by the referee.
+
+## 6. Contract v1.1 hardening (normative; supersedes conflicting paragraphs above)
+
+* Only comments authored by a login in [claims].trusted_claim_bots (default
+  ["github-actions[bot]"]) are leases. A /claimed-by written by any other account is forged:
+  it cannot grant the attacker a lease, block the true holder, extend an expired claim, or
+  trigger the bot-grace wait.
+* /release is valid only when the sender is the current lease holder. In the deterministic
+  rule a /release by anyone else is ignored, so a passer-by cannot clear another worker claim.
+* /renew <worker-id> [until ISO-8601 UTC] extends the current holder lease only and never
+  posts a second /claim; the original claim keeps its deterministic position.
+* claim, renew, release and claim-gc list issues and comments with full pagination. The
+  100-item REST default must not truncate active-claim accounting or hide the newest lease.
+* Forged-lease counts are reported in claim.json so reviewers can see attempted lock
+  manipulation without granting it any effect.

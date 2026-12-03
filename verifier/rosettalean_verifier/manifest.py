@@ -99,7 +99,10 @@ def _apply_defaults(raw: dict[str, Any]) -> dict[str, Any]:
     claims = raw.setdefault("claims", {})
     claims.setdefault("ttl_hours", 2)
     claims.setdefault("max_active_claims_per_user", 3)
+    claims.setdefault("trusted_claim_bots", ["github-actions[bot]"])
     rsi = raw.setdefault("rsi", {})
+    rsi.setdefault("applies_to_labels", ["type:conjecture-rsi", "type:refactor-compress"])
+    rsi.setdefault("compression_metric", "ast_statement_ratio")
     rsi.setdefault("min_compression_gain", 0.15)
     rsi.setdefault("require_cross_branch_bridge", True)
     rsi.setdefault("max_human_anchor_distance", 2)
@@ -239,6 +242,20 @@ class Manifest:
     @property
     def max_active_claims_per_user(self) -> int:
         return int(self.raw.get("claims", {}).get("max_active_claims_per_user", 3))
+
+    @property
+    def trusted_claim_bots(self) -> list[str]:
+        bots = self.raw.get("claims", {}).get("trusted_claim_bots", ["github-actions[bot]"])
+        return [str(bot).strip() for bot in bots if str(bot).strip()]
+
+    @property
+    def compression_metric(self) -> str:
+        return str(self.rsi_settings.get("compression_metric", "ast_statement_ratio"))
+
+    @property
+    def rsi_applies_to_labels(self) -> list[str]:
+        labels = self.rsi_settings.get("applies_to_labels", ["type:conjecture-rsi", "type:refactor-compress"])
+        return [str(label).strip() for label in labels if str(label).strip()]
 
     @property
     def rsi_settings(self) -> dict[str, Any]:

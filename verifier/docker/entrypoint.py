@@ -1,27 +1,28 @@
 #!/usr/bin/env python3
-"""In-container entrypoint: copy /src into a writable tmpfs, compile, report JSON.
+"""In-container entrypoint: copy /src into a writable tmpfs, compile or extract.
 
-The container filesystem is read-only apart from /work and /tmp, and docker is
-started with --network=none. This script is intentionally dependency-free so the
-image only needs Python 3, elan and the Lean toolchain.
+Modes (ROSETTALEAN_MODE):
+
+* `compile` (default) - compile the Lean files passed as argv, run the
+  `#print axioms` audit and emit a JSON report.
+* `extract` - run pre-written probe modules (ROSETTALEAN_PROBES, JSON list of
+  repository-relative paths) that invoke `#rosettalean_dag` /
+  `#rosettalean_tree` / `#rosettalean_type`; the probes write their JSON into
+  the writable `/out` mount. `RosettaLeanMeta` is mounted read-only at
+  `/deps/lean_meta`.
 
 Safety properties enforced here, not in the caller:
 
-* **No symbolic links.** The source tree is scanned before copying; a symlink could
-  point at /etc/passwd or any other container file and `shutil.copytree` would
-  dereference it. Any symlink aborts the run.
-* **No toolchain drift.** When the repository pins a different Lean version than
-  the one baked into the image, the run fails instead of silently compiling with
-  the wrong kernel.
-* **Mathlib build cache is preserved.** `.lake/packages` is mounted read-only at
-  `/deps/packages` by the launcher and linked into the work tree, so
-  `--network=none` compilation never needs to rebuild Mathlib, while only the
-  repository's own build output is regenerated.
-* **Kernel axiom audit.** For every declaration passed in
-  `ROSETTALEAN_AXIOM_TARGETS` a `#print axioms` probe is appended and must report
-  a subset of {propext, Classical.choice, Quot.sound}.
-* **Sorry detection.** Any "declaration uses 'sorry'" warning fails the run even
-  when the compiler exits zero.
+* **No symbolic links.** A symlink can point anywhere; any link aborts the run.
+* **No toolchain drift.** A repository pin that differs from the image toolchain
+  fails instead of silently compiling with a different kernel.
+* **No Mathlib copy explosion.** `.lake/packages` and `.lake/build` are not copied
+  into the 2GB work tmpfs; they are mounted read-only by the launcher and exposed
+  through `LEAN_PATH` instead.
+* **Kernel axiom audit.** Each declaration gets an appended `#print axioms`
+  probe; a non-zero probe exit code is a failure, and only the exact fully
+  qualified declaration name is accepted (no short-name fallback).
+* **Sorry detection.** Any "declaration uses 'sorry'" warning fails the run.
 """
 
 from __future__ import annotations
@@ -36,12 +37,15 @@ import time
 
 REPORT_BEGIN = "ROSETTALEAN_REPORT_BEGIN"
 REPORT_END = "ROSETTALEAN_REPORT_END"
-IGNORE = shutil.ignore_patterns(".git", ".lake/packages")
 ALLOWED_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
 SORRY_WARNING_RE = re.compile(r"declaration uses 'sorry'")
 AXIOM_DEPENDS_RE = re.compile(r"'(?P<name>[^']+)' depends on axioms: \[(?P<axioms>[^\]]*)\]")
 AXIOM_NONE_RE = re.compile(r"'(?P<name>[^']+)' does not depend on any axioms")
 VERSION_RE = re.compile(r"version (\d+\.\d+\.\d+)")
+PACKAGES_DIR = "/deps/packages"
+BUILD_DIR = "/deps/build"
+META_DIR = "/deps/lean_meta"
+OUT_DIR = "/out"
 
 
 def _emit(report: dict) -> None:
@@ -87,35 +91,72 @@ def _find_symlink(root: str) -> str | None:
     return None
 
 
-def _prepare_packages(workdir: str) -> list[str]:
-    """Expose the read-only Mathlib cache inside the work tree and build LEAN_PATH."""
-    extra_paths: list[str] = []
-    packages_src = "/deps/packages"
-    search_roots = []
+def _ignore(dirpath: str, names: list[str]) -> list[str]:
+    """Custom copytree ignore: never copy .git, .lake/packages or .lake/build.
+
+    `shutil.ignore_patterns(".lake/packages")` does not work: fnmatch compares a
+    single path component and a pattern with "/" never matches, which previously
+    copied multi-gigabyte Mathlib caches into a 2GB tmpfs.
+    """
+    ignored: list[str] = []
+    # Normalise independently of the host path separator so the same helper can be
+    # unit-tested on Windows while the container runs Linux.
+    normalized = dirpath.replace("\\", "/").rstrip("/")
+    if normalized == "/src" and ".git" in names:
+        ignored.append(".git")
+    if normalized == "/src/.lake":
+        for entry in ("packages", "build"):
+            if entry in names:
+                ignored.append(entry)
+    return ignored
+
+
+def _toolchain_bin_dir() -> str | None:
+    """Direct path to the baked-in toolchain binaries.
+
+    The elan shim tries to write toolchain/settings state under /opt/elan, which is
+    read-only in the sandbox. Running the real `lean`/`lake` binaries from the
+    installed toolchain avoids the shim entirely.
+    """
+    base = "/opt/elan/toolchains"
+    if not os.path.isdir(base):
+        return None
+    for name in sorted(os.listdir(base)):
+        candidate = os.path.join(base, name, "bin")
+        if os.path.isdir(candidate) and os.path.isfile(os.path.join(candidate, "lake")):
+            return candidate
+    return None
+
+
+def _lean_lib_paths() -> list[str]:
+    """LEAN_PATH entries exposed by the read-only mounts (Lean 4.36 layout)."""
+    paths: list[str] = []
+    build_lib = os.path.join(BUILD_DIR, "lib", "lean")
+    if os.path.isdir(build_lib):
+        paths.append(build_lib)
+    if os.path.isdir(PACKAGES_DIR):
+        for name in sorted(os.listdir(PACKAGES_DIR)):
+            lib = os.path.join(PACKAGES_DIR, name, ".lake", "build", "lib", "lean")
+            if os.path.isdir(lib):
+                paths.append(lib)
+    if os.path.isdir(META_DIR):
+        paths.append(META_DIR)
+    return paths
+
+
+def _prepare_packages(workdir: str) -> None:
+    """Link the read-only package cache into the work tree for lake resolution."""
     lake_dir = os.path.join(workdir, ".lake")
-    if os.path.isdir(packages_src):
+    if os.path.isdir(PACKAGES_DIR):
         os.makedirs(lake_dir, exist_ok=True)
         link = os.path.join(lake_dir, "packages")
         if not os.path.exists(link):
-            os.symlink(packages_src, link)
-        search_roots.append(packages_src)
-    build_lib = os.path.join(workdir, ".lake", "build", "lib")
-    if os.path.isdir(build_lib):
-        extra_paths.append(build_lib)
-    for package_root in search_roots:
-        for name in sorted(os.listdir(package_root)):
-            lib = os.path.join(package_root, name, ".lake", "build", "lib")
-            if os.path.isdir(lib):
-                extra_paths.append(lib)
-    search_roots.append(os.path.join(workdir, ".lake", "packages"))
-    for package_root in search_roots[1:]:
-        if not os.path.isdir(package_root):
-            continue
-        for name in sorted(os.listdir(package_root)):
-            lib = os.path.join(package_root, name, ".lake", "build", "lib")
-            if os.path.isdir(lib):
-                extra_paths.append(lib)
-    return extra_paths
+            os.symlink(PACKAGES_DIR, link)
+    if os.path.isdir(BUILD_DIR):
+        os.makedirs(lake_dir, exist_ok=True)
+        link = os.path.join(lake_dir, "build")
+        if not os.path.exists(link):
+            os.symlink(BUILD_DIR, link)
 
 
 def _build_axiom_check(workdir: str, relative: str, declarations: list[str]) -> tuple[str, str] | None:
@@ -135,6 +176,7 @@ def _build_axiom_check(workdir: str, relative: str, declarations: list[str]) -> 
 
 
 def _parse_axioms(output: str, declarations: list[str]) -> tuple[list[dict], list[str]]:
+    """Parse #print axioms output; a missing *exact* declaration is a failure."""
     found: dict[str, list[str]] = {}
     for match in AXIOM_DEPENDS_RE.finditer(output):
         found[match.group("name")] = [
@@ -145,14 +187,9 @@ def _parse_axioms(output: str, declarations: list[str]) -> tuple[list[dict], lis
     entries: list[dict] = []
     problems: list[str] = []
     for declaration in declarations:
-        short = declaration.split(".")[-1]
-        axioms = None
-        for name, values in found.items():
-            if name == declaration or name.split(".")[-1] == short:
-                axioms = values
-                break
+        axioms = found.get(declaration)
         if axioms is None:
-            problems.append(f"no #print axioms result for {declaration!r}")
+            problems.append(f"no #print axioms result for {declaration!r} (exact full name required)")
             entries.append({"file": None, "declaration": declaration, "axioms": [], "ok": False, "raw": "missing result"})
             continue
         unexpected = sorted(set(axioms) - ALLOWED_AXIOMS)
@@ -203,30 +240,56 @@ def _run_lake(workdir: str, argv: list[str], env: dict, timeout: float) -> dict:
         return {"exit_code": None, "stdout": "", "stderr": f"failed to start lake: {exc}", "duration_s": 0}
 
 
+def _scan_sorry(results: list[dict]) -> list[str]:
+    warnings: list[str] = []
+    for result in results:
+        for line in (result.get("stdout", "") + "\n" + result.get("stderr", "")).splitlines():
+            if SORRY_WARNING_RE.search(line.strip()):
+                warnings.append(line.strip())
+    return warnings
+
+
+def _emit_report(payload: dict) -> int:
+    _emit(payload)
+    return 0 if payload.get("ok") else 1
+
+
 def main(argv: list[str]) -> int:
-    files = [arg for arg in argv[1:] if arg]
+    mode = os.environ.get("ROSETTALEAN_MODE", "compile").strip().lower() or "compile"
     timeout = float(os.environ.get("ROSETTALEAN_LEAN_TIMEOUT", "900"))
     toolchain = _toolchain_file()
     expected = _expected_version(toolchain)
     installed = _installed_version()
     started = time.time()
+    probe_files = [arg for arg in argv[1:] if arg]
+    probe_list: list[str] = []
+    if mode == "extract":
+        raw_probes = os.environ.get("ROSETTALEAN_PROBES", "[]")
+        try:
+            probe_list = [str(item) for item in json.loads(raw_probes)]
+        except json.JSONDecodeError:
+            probe_list = []
+            mode = "invalid"
 
     def fail(error: str, **extra) -> int:
-        report = {
+        payload = {
             "ok": False,
             "error": error,
+            "mode": mode,
             "toolchain": toolchain,
             "installed_toolchain": installed,
             "results": [],
+            "probes": [],
             "axiom_results": [],
             "axiom_problems": [],
             "sorry_warnings": [],
             "duration_s": round(time.time() - started, 3),
         }
-        report.update(extra)
-        _emit(report)
-        return 1
+        payload.update(extra)
+        return _emit_report(payload)
 
+    if mode not in ("compile", "extract"):
+        return fail(f"unsupported extraction mode {mode!r}")
     if expected and installed and expected != installed:
         return fail(
             f"toolchain mismatch: repository pins Lean {expected} but the sandbox image provides {installed}; "
@@ -242,21 +305,59 @@ def main(argv: list[str]) -> int:
     workdir = "/work/repo"
     shutil.rmtree(workdir, ignore_errors=True)
     try:
-        shutil.copytree("/src", workdir, symlinks=False, ignore=IGNORE, dirs_exist_ok=True)
+        shutil.copytree("/src", workdir, symlinks=False, ignore=_ignore, dirs_exist_ok=True)
     except OSError as exc:
         return fail(f"copy failed: {exc}")
+    _prepare_packages(workdir)
 
-    extra_path = _prepare_packages(workdir)
+    default_path = os.environ.get("PATH", "/opt/elan/bin:/usr/local/bin:/usr/bin:/bin")
+    toolchain_bin = _toolchain_bin_dir()
     env = {
-        "PATH": os.environ.get("PATH", "/opt/elan/bin:/usr/local/bin:/usr/bin:/bin"),
+        "PATH": (toolchain_bin + ":" + default_path) if toolchain_bin else default_path,
         "HOME": "/tmp",
         "ELAN_HOME": os.environ.get("ELAN_HOME", "/opt/elan"),
         "LEAN_ABORT_ON_PANIC": "1",
         "LEAN_NUM_THREADS": "1",
     }
+    extra_path = _lean_lib_paths()
     if extra_path:
         env["LEAN_PATH"] = ":".join(extra_path)
 
+    if mode == "extract":
+        results = []
+        ok = True
+        for rel in probe_list:
+            probe_path = os.path.join(workdir, rel)
+            if not os.path.isfile(probe_path):
+                ok = False
+                results.append({"file": rel, "exit_code": None, "stdout": "", "stderr": "probe file missing", "duration_s": 0})
+                continue
+            result = _run_lake(workdir, ["lake", "env", "lean", rel], env, timeout)
+            result["file"] = rel
+            results.append(result)
+            ok = ok and result["exit_code"] == 0
+        sorry_warnings = _scan_sorry(results)
+        if sorry_warnings:
+            ok = False
+        outputs_available = os.path.isdir(OUT_DIR) and os.listdir(OUT_DIR)
+        if not outputs_available:
+            ok = False
+        return _emit_report(
+            {
+                "ok": ok,
+                "mode": mode,
+                "toolchain": toolchain,
+                "installed_toolchain": installed,
+                "results": results,
+                "probes": probe_list,
+                "axiom_results": [],
+                "axiom_problems": [] if outputs_available else ["probe produced no output artifact"],
+                "sorry_warnings": sorry_warnings,
+                "duration_s": round(time.time() - started, 3),
+            }
+        )
+
+    files = probe_files
     results = []
     ok = True
     for rel in files:
@@ -264,12 +365,7 @@ def main(argv: list[str]) -> int:
         result["file"] = rel
         results.append(result)
         ok = ok and result["exit_code"] == 0
-
-    sorry_warnings = []
-    for result in results:
-        for line in (result["stdout"] + "\n" + result["stderr"]).splitlines():
-            if SORRY_WARNING_RE.search(line.strip()):
-                sorry_warnings.append(line.strip())
+    sorry_warnings = _scan_sorry(results)
     if sorry_warnings:
         ok = False
 
@@ -295,6 +391,15 @@ def main(argv: list[str]) -> int:
         except OSError:
             pass
         output = result["stdout"] + "\n" + result["stderr"]
+        if result["exit_code"] != 0:
+            axiom_problems.append(
+                f"{relative}: #print axioms probe exited with {result['exit_code']}: "
+                + (result["stderr"] or result["stdout"])[-1500:]
+            )
+            for line in output.splitlines():
+                if SORRY_WARNING_RE.search(line.strip()):
+                    sorry_warnings.append(line.strip())
+            continue
         entries, problems = _parse_axioms(output, list(declarations))
         for entry in entries:
             entry["file"] = relative
@@ -307,19 +412,20 @@ def main(argv: list[str]) -> int:
     if sorry_warnings or axiom_problems:
         ok = False
 
-    _emit(
+    return _emit_report(
         {
             "ok": ok,
+            "mode": mode,
             "toolchain": toolchain,
             "installed_toolchain": installed,
             "results": results,
+            "probes": [],
             "axiom_results": axiom_results,
             "axiom_problems": axiom_problems,
             "sorry_warnings": sorry_warnings,
             "duration_s": round(time.time() - started, 3),
         }
     )
-    return 0 if ok else 1
 
 
 if __name__ == "__main__":

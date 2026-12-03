@@ -42,7 +42,7 @@ def _iso(offset_seconds: float = 0.0) -> str:
 
 
 class MockGitHubState:
-    def __init__(self, *, owner: str, repo: str, token: str, login: str = "referee-bot") -> None:
+    def __init__(self, *, owner: str, repo: str, token: str, login: str = "github-actions[bot]") -> None:
         self.owner = owner
         self.repo = repo
         self.token = token
@@ -220,7 +220,7 @@ class _MockHandler(BaseHTTPRequestHandler):
 
 
 class MockGitHub:
-    def __init__(self, owner="OpenPolymath", repo="openpolymath", *, token="test-token", login="referee-bot"):
+    def __init__(self, owner="OpenPolymath", repo="openpolymath", *, token="test-token", login="github-actions[bot]"):
         self.state = MockGitHubState(owner=owner, repo=repo, token=token, login=login)
         handler = type("_BoundMockHandler", (_MockHandler,), {"state": self.state})
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
@@ -338,7 +338,7 @@ def _seed_lease(gh, number, login, offset_seconds, *, created_at=None, labels=("
     return gh.add_comment(
         number,
         "/claimed-by @" + login + " until " + _iso(offset_seconds),
-        author="referee-bot",
+        author="github-actions[bot]",
         created_at=created_at,
     )
 
@@ -507,7 +507,7 @@ def test_claim_gc_expires_stale_and_malformed_leases(simple_repo):
         gh.add_comment(
             41,
             "/claimed-by @alice until " + _iso(-72 * 3600),
-            author="referee-bot",
+            author="github-actions[bot]",
             created_at=_iso(-72 * 3600),
         )
         _seed_lease(gh, 42, "bob", 3600)
@@ -515,7 +515,7 @@ def test_claim_gc_expires_stale_and_malformed_leases(simple_repo):
         gh.add_comment(
             43,
             "/claimed-by @carol until not-a-date",
-            author="referee-bot",
+            author="github-actions[bot]",
             created_at=_iso(-72 * 3600),
         )
         env = _env(
@@ -643,6 +643,7 @@ def test_attribution_verify_rsi_cross_branch_failure(tmp_path):
         BASE_SHA=base,
         PR_AUTHOR="alice",
         EXTRACTOR_BACKEND="source",
+        PR_LABELS='["type:conjecture-rsi"]',
     )
     proc = _run("attribution.py", env, cwd=root)
     assert proc.returncode == 1, proc.stdout + proc.stderr
@@ -675,6 +676,7 @@ def test_attribution_verify_rsi_compression_gate_passes(tmp_path):
         BASE_SHA=base,
         PR_AUTHOR="bob",
         EXTRACTOR_BACKEND="source",
+        PR_LABELS='["type:refactor-compress"]',
     )
     proc = _run("attribution.py", env, cwd=root)
     assert proc.returncode == 0, proc.stdout + proc.stderr
@@ -743,8 +745,11 @@ def test_attribution_sync_updates_pair_authors_and_sbom(tmp_path):
     assert list(parsed.mapping.keys())[-1] == "joint_attribution"
 
     authors_text = (root / "AUTHORS.md").read_text(encoding="utf-8")
+    assert "<!-- rosettalean:authors:start -->" in authors_text
+    assert "<!-- rosettalean:authors:end -->" in authors_text
+    assert "**" + JOINT + "**" in authors_text
     non_empty = [line for line in authors_text.splitlines() if line.strip()]
-    assert non_empty[-1] == "**" + JOINT + "**"
+    assert non_empty[-1] == "<!-- rosettalean:authors:end -->"
     rows = [line for line in non_empty if line.startswith("| ") and "Contributor" not in line and "---" not in line]
     assert rows
     row_scores = [float(line.rsplit("|", 2)[-2].strip()) for line in rows]
@@ -988,3 +993,206 @@ def test_resolve_sandbox_image_hashes_the_toolchain(tmp_path):
     assert fallback["toolchain"] == toolchain
     assert fallback["toolchain-source"] == "rosettalean.toml"
     assert fallback["image"] == "rosettalean/verifier:" + digest
+
+
+def test_forged_lease_from_untrusted_account_is_ignored(simple_repo):
+    repo, report_dir = simple_repo
+    with MockGitHub() as gh:
+        gh.add_issue(11, labels=["status:open"])
+        # Attacker forges a valid-looking lease granting themselves the task.
+        gh.add_comment(
+            11,
+            "/claimed-by @alice until " + _iso(2 * 3600),
+            author="mallory",
+        )
+        env = _env(
+            repo,
+            report_dir,
+            GITHUB_TOKEN="test-token",
+            GITHUB_REPOSITORY="OpenPolymath/openpolymath",
+            GITHUB_API_URL=gh.api_url,
+            ISSUE_NUMBER="11",
+            COMMENT_BODY="/claim worker-bob",
+            COMMENT_AUTHOR="bob",
+        )
+        proc = _run("claim.py", env, cwd=repo)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        report = _read_json(report_dir / "claim.json")
+        assert report["outcome"] == "granted"
+        assert report["ignored_forged_leases"] >= 1
+        holders = [c["body"].split()[1] for c in gh.comments(11) if c["body"].startswith("/claimed-by @")]
+        assert holders[-1] == "@bob"
+
+
+def test_renew_by_holder_extends_the_lease_without_a_second_claim(simple_repo):
+    repo, report_dir = simple_repo
+    with MockGitHub() as gh:
+        gh.add_issue(12, labels=["status:open", "claimed"])
+        gh.add_comment(12, "/claimed-by @alice until " + _iso(3600), author="github-actions[bot]")
+        env = _env(
+            repo,
+            report_dir,
+            GITHUB_TOKEN="test-token",
+            GITHUB_REPOSITORY="OpenPolymath/openpolymath",
+            GITHUB_API_URL=gh.api_url,
+            ISSUE_NUMBER="12",
+            COMMENT_BODY="/renew worker-alice",
+            COMMENT_AUTHOR="alice",
+        )
+        proc = _run("claim.py", env, cwd=repo)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        report = _read_json(report_dir / "claim.json")
+        assert report["outcome"] == "renewed"
+        assert report["lease_until"]
+        assert "claimed" in gh.labels(12)
+        assert not any(comment["body"].startswith("/claim ") for comment in gh.comments(12))
+        leases = [comment["body"] for comment in gh.comments(12) if comment["body"].startswith("/claimed-by @")]
+        assert len(leases) == 2
+        assert report["renewed_from"]
+
+
+def test_renew_by_non_holder_is_rejected(simple_repo):
+    repo, report_dir = simple_repo
+    with MockGitHub() as gh:
+        gh.add_issue(13, labels=["status:open", "claimed"])
+        gh.add_comment(13, "/claimed-by @alice until " + _iso(3600), author="github-actions[bot]")
+        env = _env(
+            repo,
+            report_dir,
+            GITHUB_TOKEN="test-token",
+            GITHUB_REPOSITORY="OpenPolymath/openpolymath",
+            GITHUB_API_URL=gh.api_url,
+            ISSUE_NUMBER="13",
+            COMMENT_BODY="/renew worker-bob",
+            COMMENT_AUTHOR="bob",
+        )
+        proc = _run("claim.py", env, cwd=repo)
+        assert proc.returncode == 1
+        report = _read_json(report_dir / "claim.json")
+        assert report["outcome"] == "refused_not_holder"
+
+
+def test_release_by_non_holder_is_rejected(simple_repo):
+    repo, report_dir = simple_repo
+    with MockGitHub() as gh:
+        gh.add_issue(14, labels=["status:open", "claimed"])
+        gh.add_comment(14, "/claimed-by @alice until " + _iso(3600), author="github-actions[bot]")
+        env = _env(
+            repo,
+            report_dir,
+            GITHUB_TOKEN="test-token",
+            GITHUB_REPOSITORY="OpenPolymath/openpolymath",
+            GITHUB_API_URL=gh.api_url,
+            ISSUE_NUMBER="14",
+            COMMENT_BODY="/release worker-bob",
+            COMMENT_AUTHOR="bob",
+        )
+        proc = _run("claim.py", env, cwd=repo)
+        assert proc.returncode == 1
+        report = _read_json(report_dir / "claim.json")
+        assert report["outcome"] == "refused_not_holder"
+        assert "claimed" in gh.labels(14)
+
+
+def test_attribution_sync_preserves_authors_prose_and_updates_index_and_papers(tmp_path):
+    root = write_repo(
+        tmp_path / "repo",
+        {
+            LEAN_PATH: LEAN_MODULE_PROVED,
+            DOC_PATH: _verified_doc(),
+            "lakefile.toml": 'name = "openpolymath"\n',
+        },
+        manifest=manifest_text(),
+    )
+    (root / "trajectories" / "number_theory").mkdir(parents=True)
+    (root / "trajectories" / "number_theory" / "primes.jsonl").write_text(
+        '{"type": "header"}\n{"type": "final"}\n', encoding="utf-8"
+    )
+    (root / "papers" / "sbom").mkdir(parents=True)
+    authors_before = (
+        "# Authors\n\n"
+        "This file explains the attribution policy and the five columns below.\n"
+        "Do not delete this prose.\n\n"
+        "<!-- rosettalean:authors:start -->\n"
+        "<!-- rosettalean:authors:end -->\n\n"
+        "## Policy\n\n"
+        "Contributions are 0-100 and joint attribution is last.\n"
+    )
+    (root / "AUTHORS.md").write_text(authors_before, encoding="utf-8")
+    init_git_repo(root)
+    base = commit_all(root, "base", name="Ada Lovelace", email="ada@example.com")
+    head_lean = LEAN_MODULE_PROVED.replace(
+        "  obtain \u27e8p, hpn, hp\u27e9 := Nat.exists_infinite_primes n\n  exact \u27e8p, hpn, hp\u27e9",
+        "  rcases Nat.exists_infinite_primes n with \u27e8p, hpn, hp\u27e9\n  refine \u27e8p, hpn, hp\u27e9",
+    )
+    (root / LEAN_PATH).write_text(head_lean, encoding="utf-8")
+    commit_all(root, "revise proof", name="Bob Stone", email="bob@example.com")
+    report_dir = tmp_path / "reports"
+    report_dir.mkdir()
+    env = _env(
+        root,
+        report_dir,
+        BASE_SHA=base,
+        HEAD_SHA="HEAD",
+        EXTRACTOR_BACKEND="source",
+        WORKFLOW="push",
+    )
+    proc = _run("attribution_sync.py", env, cwd=root)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    report = _read_json(report_dir / "attribution-sync.json")
+
+    authors_after = (root / "AUTHORS.md").read_text(encoding="utf-8")
+    assert authors_after.startswith("# Authors\n\nThis file explains the attribution policy")
+    assert "## Policy" in authors_after
+    assert "Contributions are 0-100" in authors_after
+    assert "Ada Lovelace" in authors_after
+
+    index_path = root / "trajectories" / "index.toml"
+    assert index_path.is_file()
+    index_text = index_path.read_text(encoding="utf-8")
+    assert "theorem_file = \"theorems/number_theory/primes.lean\"" in index_text
+    assert "sha256:" in index_text
+    assert report["artifacts"].get("trajectory_index")
+
+    papers = sorted((root / "papers" / "sbom").glob("*.toml"))
+    assert papers, "papers/sbom toml should be generated when the directory exists"
+    paper_text = papers[0].read_text(encoding="utf-8")
+    assert "infrastructure_count" in paper_text
+    assert report["artifacts"].get("papers_sbom")
+
+
+def test_ordinary_proof_pr_without_rsi_label_is_not_blocked(tmp_path):
+    root = write_repo(
+        tmp_path / "repo",
+        {
+            LEAN_PATH: LEAN_MODULE_PROVED,
+            DOC_PATH: "placeholder\n",
+            "lakefile.toml": 'name = "openpolymath"\n',
+        },
+        manifest=manifest_text(cross_branch=True),
+    )
+    init_git_repo(root)
+    base = commit_all(root, "base")
+    report_dir = tmp_path / "reports"
+    report_dir.mkdir()
+    (report_dir / "changed-files.txt").write_text(LEAN_PATH + "\n", encoding="utf-8")
+    (report_dir / "change.diff").write_text(
+        unified_diff(LEAN_PATH, LEAN_MODULE_PROVED, LEAN_MODULE_PROVED + "\n-- edited\n"),
+        encoding="utf-8",
+    )
+    env = _env(
+        root,
+        report_dir,
+        IS_PR="true",
+        BASE_SHA=base,
+        PR_AUTHOR="alice",
+        EXTRACTOR_BACKEND="source",
+    )
+    proc = _run("attribution.py", env, cwd=root)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    report = _read_json(report_dir / "attribution.json")
+    assert report["ok"] is True
+    assert report["rsi"]["ok"] is True
+    assert report["rsi"]["status"] == "passed"
+    assert report["rsi"]["details"]["scope"]["in_scope"] is False
+    assert report["rsi"]["details"]["gates"]["cross_branch_bridge"]["status"] == "informational"

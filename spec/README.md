@@ -1,4 +1,4 @@
-# RosettaLean Protocol Specification (v1.0)
+# RosettaLean Protocol Specification (v1.1)
 
 RosettaLean is a *protocol and tooling layer*, not a corpus. Downstream repositories
 (such as OpenPolymath) own their mathematics; this specification defines the machine
@@ -19,7 +19,7 @@ Everything in this directory is normative unless marked **informative**.
 | [security.md](security.md) | Zero-trust admission rules for externally submitted Lean patches |
 | [rosettalean.example.toml](rosettalean.example.toml) | Valid, fully commented reference manifest |
 
-## Frozen contract v1.0 (single source of truth)
+## Frozen contract v1.1 (additive to v1.0; single source of truth)
 
 Both RosettaLean and downstream repositories (OpenPolyMath) pin the following
 interface. Changes require a protocol major-version bump.

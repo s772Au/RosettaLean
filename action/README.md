@@ -1,6 +1,6 @@
 # RosettaLean GitHub Action
 
-Contract v1.0 reusable composite action for downstream zero-server mathematics
+Contract v1.1 reusable composite action for downstream zero-server mathematics
 repositories. It exposes four fail-closed modes behind one entry point:
 
 | Mode | Trigger | What it does |
@@ -201,6 +201,7 @@ It emits the four stable outputs and a job summary:
 | `base-ref` / `head-ref` | `github.event.before` / `github.sha` | attribution-sync changed-file range |
 | `setup-toolchain` | `true` | installs elan from `lean-toolchain` when `lake` is missing |
 | `mathlib-cache` | `true` | caches `.lake` + `elan`; runs `lake exe cache get` on a miss |
+| `extractor-backend` | `auto` | Lean DAG/tree extraction inside the Docker sandbox; `source` keeps the textual fallback and never runs host `lake` |
 | `sandbox` | `docker` | `docker` (isolated, required), `auto`, `local`; any other value fails closed |
 | `allow-local` | `false` | must be `true` to accept the non-isolated backend (the legacy `allow-local-sandbox` input was replaced by this name in contract v1.0) |
 | `build-image` / `image` | `true` / `rosettalean/verifier:0.1.0` | the image tag is replaced by the toolchain hash |

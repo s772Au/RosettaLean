@@ -128,7 +128,7 @@ def ensure_lean_meta(package: str | Path | None = None) -> Path:
         build_dir,
         ignore=shutil.ignore_patterns(".lake", ".git", "*.olean", "*.ilean", "*.c", "*.trace"),
     )
-    env = dict(os.environ)
+    env = _trusted_env()
     env.setdefault("LEAN_ABORT_ON_PANIC", "1")
     env["LEAN_NUM_THREADS"] = "1"
     try:
@@ -151,6 +151,18 @@ def ensure_lean_meta(package: str | Path | None = None) -> Path:
     return lib_dir
 
 
+def _trusted_env() -> dict[str, str]:
+    """Environment for building the *trusted* RosettaLeanMeta package.
+
+    Host-side Lean runs are only ever performed for trusted local development; the
+    mandatory CI/action/worker path executes PR-head code inside DockerSandbox. The
+    environment is still scrubbed so tokens or proxy settings never leak into Lean.
+    """
+    from rosettalean_verifier.sandbox import _clean_env
+
+    return _clean_env()
+
+
 def _run_lean_probe(
     root: Path,
     lean_source: str,
@@ -159,7 +171,7 @@ def _run_lean_probe(
 ) -> tuple[int, str]:
     probe_name = f"RosettaLeanProbe_{hashlib.sha256(lean_source.encode('utf-8')).hexdigest()[:12]}.lean"
     probe_path = root / probe_name
-    env = dict(os.environ)
+    env = _trusted_env()
     env.setdefault("LEAN_ABORT_ON_PANIC", "1")
     env["LEAN_NUM_THREADS"] = "1"
     try:
@@ -324,6 +336,62 @@ def kernel_type_signature(
         out_path.unlink(missing_ok=True)
 
 
+def extract_with_sandbox(
+    sandbox,
+    *,
+    project_root: str | Path,
+    lean_file: str,
+    lean_name: str,
+    local_names: list[str],
+    meta_lib_dir: str | Path,
+    timeout: float = 900.0,
+    theorems_root: str = "theorems",
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Extract the DAG and proof tree inside the Docker sandbox.
+
+    PR-head Lean code is never executed on the host: the probe is written to the
+    checkout but elaborated only inside the network-disabled container, with the
+    prebuilt RosettaLeanMeta `.olean` library mounted read-only.
+    """
+    root = Path(project_root).resolve()
+    source_path = root / lean_file
+    if not source_path.is_file():
+        raise LeanMetaError(f"target Lean file not found: {lean_file}")
+    source = source_path.read_text(encoding="utf-8")
+    dag, tree = sandbox.extract_dag_tree(
+        root,
+        lean_file,
+        source,
+        lean_name,
+        local_names,
+        meta_lib_dir=meta_lib_dir,
+        timeout=timeout,
+    )
+    dag = _normalize_lean_dag(dag, root=root, lean_file=lean_file, lean_name=lean_name, theorems_root=theorems_root)
+    return dag, tree
+
+
+def kernel_type_signature_with_sandbox(
+    sandbox,
+    *,
+    project_root: str | Path,
+    lean_file: str,
+    source_text: str,
+    lean_name: str,
+    meta_lib_dir: str | Path,
+    timeout: float = 300.0,
+) -> dict[str, Any] | None:
+    """Kernel elaborated type produced by a sandboxed `#rosettalean_type` probe."""
+    return sandbox.kernel_type_signature(
+        project_root,
+        lean_file,
+        source_text,
+        lean_name,
+        meta_lib_dir=meta_lib_dir,
+        timeout=timeout,
+    )
+
+
 def extract_artifacts(
     *,
     root: str | Path,
@@ -335,14 +403,46 @@ def extract_artifacts(
     toolchain: str = "",
     local_names: list[str] | None = None,
     timeout: float = 900.0,
+    sandbox=None,
+    meta_lib_dir: str | Path | None = None,
 ) -> ExtractionResult:
-    """Extract a DAG (and proof tree when possible) honouring the backend request."""
+    """Extract a DAG (and proof tree when possible) honouring the backend request.
+
+    When *sandbox* is a DockerSandbox, the Lean path runs entirely inside the
+    container. Without a sandbox, only the source heuristic is used unless the
+    explicit `lean` backend was requested (trusted local development).
+    """
     root_path = Path(root)
     warnings: list[str] = []
     if backend not in ("auto", "lean", "source"):
         raise ValueError(f"unknown extractor backend {backend!r}")
 
-    if backend in ("auto", "lean"):
+    if backend in ("auto", "lean") and sandbox is not None:
+        try:
+            names = local_names
+            if names is None:
+                index = collect_declarations(root_path, theorems_root=theorems_root)
+                names = sorted(key for key in index if not key.startswith("short:"))
+            from rosettalean_verifier.sandbox import SandboxError, SandboxUnavailable
+
+            if meta_lib_dir is None:
+                meta_lib_dir = ensure_lean_meta()
+            dag, tree = extract_with_sandbox(
+                sandbox,
+                project_root=root_path,
+                lean_file=lean_file,
+                lean_name=lean_name,
+                local_names=names,
+                meta_lib_dir=meta_lib_dir,
+                timeout=timeout,
+                theorems_root=theorems_root,
+            )
+            return ExtractionResult(dag=dag, proof_tree=tree, backend="lean-meta-docker", warnings=warnings)
+        except (SandboxError, SandboxUnavailable, LeanMetaUnavailable, LeanMetaError) as exc:
+            if backend == "lean":
+                raise
+            warnings.append(f"in-sandbox Lean extraction unavailable, falling back to source heuristic: {exc}")
+    elif backend in ("auto", "lean"):
         try:
             names = local_names
             if names is None:
@@ -382,7 +482,9 @@ __all__ = [
     "ensure_lean_meta",
     "extract_artifacts",
     "extract_with_lean",
+    "extract_with_sandbox",
     "kernel_type_signature",
+    "kernel_type_signature_with_sandbox",
     "lean_available",
     "module_name_for",
 ]

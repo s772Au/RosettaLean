@@ -11,7 +11,12 @@ import json
 import os
 import sys
 
-from rosettalean_verifier.diff import parse_diff, protected_file_violations
+from rosettalean_verifier.diff import (
+    build_artifact_violations,
+    is_build_artifact_path,
+    parse_diff,
+    protected_file_violations,
+)
 from rosettalean_verifier.pairs import check_pr, check_repository, open_sorry_lean_paths
 from rosettalean_verifier.preflight import check_files, check_patches
 from rosettalean_verifier.rules import RuleSet, Violation
@@ -100,6 +105,21 @@ def main() -> int:
             {path for patch in patches for path in patch.touched_paths} | set(changed_files())
         )
         path_violations.extend(_index_symlink_violations(touched))
+        for candidate in touched:
+            if is_build_artifact_path(candidate):
+                path_violations.append(
+                    Violation(
+                        rule="build_artifact_path",
+                        category="path_policy",
+                        severity="error",
+                        message=f"pull request touches generated build output or .lake path {candidate!r}",
+                        remediation="Build artifacts are never admitted, regardless of protected_files.",
+                        file=candidate,
+                        line=0,
+                        column=0,
+                        snippet=candidate,
+                    )
+                )
         _stage("path_policy", path_violations)
 
         pinning_violations = []

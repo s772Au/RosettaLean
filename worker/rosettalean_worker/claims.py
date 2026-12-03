@@ -20,11 +20,12 @@ import re
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Callable
+from typing import Callable, Iterable
 
 from .github import GitHubClient, IssueComment
 
 LEASE_RE = re.compile(r"^/claimed-by @([A-Za-z0-9_.-]+) until ([0-9T:\-+Z.]+)\s*$", re.MULTILINE)
+DEFAULT_TRUSTED_CLAIM_BOTS = ("github-actions[bot]",)
 CLAIM_LINE_RE = re.compile(r"^/claim(?:\s|$)")
 RELEASE_LINE_RE = re.compile(r"^/release(?:\s|$)")
 
@@ -112,6 +113,7 @@ class ClaimCoordinator:
         poll_timeout_seconds: float = 900.0,
         claim_timeout_hours: float = 2.0,
         bot_grace_polls: int = 2,
+        trusted_claim_bots: Iterable[str] | None = None,
         sleep: Callable[[float], None] = time.sleep,
         now: Callable[[], datetime] = utc_now,
     ) -> None:
@@ -125,6 +127,8 @@ class ClaimCoordinator:
         self.poll_timeout = max(0.0, float(poll_timeout_seconds))
         self.claim_timeout = timedelta(hours=float(claim_timeout_hours))
         self._grace_polls = max(0, int(bot_grace_polls))
+        bots = trusted_claim_bots if trusted_claim_bots is not None else DEFAULT_TRUSTED_CLAIM_BOTS
+        self.trusted_claim_bots = frozenset(str(bot).casefold() for bot in bots if str(bot).strip())
         self._sleep = sleep
         self._now = now
 
@@ -231,8 +235,14 @@ class ClaimCoordinator:
         *,
         allow_fallback: bool = True,
     ) -> ClaimGranted | ClaimLost | None:
-        lease = self._latest_bot_lease(comments)
-        bot_present = any(LEASE_RE.search(comment.body) for comment in comments)
+        lease = self._latest_bot_lease(comments, trusted_bots=self.trusted_claim_bots)
+        # A forged /claimed-by from an untrusted account is not evidence that a
+        # referee bot exists and must not trigger the grace-period wait either.
+        bot_present = any(
+            LEASE_RE.search(comment.body)
+            and (comment.author or "").casefold() in self.trusted_claim_bots
+            for comment in comments
+        )
         if lease is not None:
             lease_login, lease_until = lease
             if lease_until <= now:
@@ -286,16 +296,27 @@ class ClaimCoordinator:
         )
 
     @staticmethod
-    def _latest_bot_lease(comments: list[IssueComment]) -> tuple[str, datetime] | None:
-        """Return the newest lease comment (by comment order, not by expiry).
+    def _latest_bot_lease(
+        comments: list[IssueComment],
+        *,
+        trusted_bots: Iterable[str] | None = None,
+    ) -> tuple[str, datetime] | None:
+        """Return the newest *trusted* lease comment, ordered by comment id.
 
         A release or expiry is expressed as a *newer* comment carrying a past
-        expiry, so ordering by comment id is what makes revocation work; ordering
-        by the lease timestamp would let an older long lease win.
+        expiry, so ordering by comment id is what makes revocation work. Leases
+        authored by anyone outside `trusted_claim_bots` are ignored entirely: an
+        attacker can otherwise forge a lease granting themselves the issue.
         """
+        trusted = frozenset(
+            str(bot).casefold()
+            for bot in (trusted_bots if trusted_bots is not None else DEFAULT_TRUSTED_CLAIM_BOTS)
+        )
         latest: tuple[str, datetime] | None = None
         latest_id = -1
         for comment in comments:
+            if (comment.author or "").casefold() not in trusted:
+                continue
             match = LEASE_RE.search(comment.body)
             if match is None:
                 continue
@@ -325,16 +346,20 @@ class ClaimCoordinator:
         """
         current = now or utc_now()
         timeout = claim_timeout or timedelta(hours=2)
-        release_key = (datetime.min.replace(tzinfo=timezone.utc), -1)
+        releases: list[tuple[str, tuple[datetime, int]]] = []
         for comment in comments:
             if RELEASE_LINE_RE.match(comment.first_line()):
-                release_key = max(release_key, (_comment_time(comment), comment.id))
+                releases.append(((comment.author or "").casefold(), (_comment_time(comment), comment.id)))
         active: list[IssueComment] = []
         for comment in comments:
             if not CLAIM_LINE_RE.match(comment.first_line()):
                 continue
             comment_key = (_comment_time(comment), comment.id)
-            if comment_key <= release_key:
+            author = (comment.author or "").casefold()
+            # A /release only revokes the releaser's own claim: a passer-by must
+            # not be able to clear someone else's lock in deterministic mode.
+            holder_releases = [key for release_author, key in releases if release_author == author]
+            if holder_releases and comment_key <= max(holder_releases):
                 continue
             if current - _comment_time(comment) > timeout:
                 continue  # stale claim from a dead worker: no deadlock

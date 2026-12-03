@@ -158,3 +158,29 @@ Lean's own obfuscation layers:
   authorship.
 * Repositories that disable stage 4 accept compile-time risk explicitly via a maintainer
   override recorded in the PR thread; the Action still runs stages 1-3 and 5-6.
+
+## Contract v1.1 hardening (round 2)
+
+* PR-head Lean is never executed on the host: compile, #print axioms audit,
+  kernel-level type comparison and Proof-DAG/tree extraction run only inside the
+  network-disabled Docker sandbox, with a read-only prebuilt RosettaLeanMeta olean mount.
+  The driver reuses the sandbox environment sanitizer so tokens and proxies never reach
+  the container.
+* Forbidden elaboration extensions and resource bombs: [builtin_init],
+  [builtin_command_elab], [builtin_term_elab], [builtin_tactic], [builtin_simproc],
+  [builtin_dsimproc], dbg_trace, and set_option maxRecDepth / maxHeartbeats /
+  maxSynthDepth. The parser rejects them in any attribute or command region.
+* Instance and shadowing defense: local instance, scoped instance and priority instances
+  are rejected in theorems/, and a curated SHADOWED_BASE_NAMES list (Real, ℝ, Rat, ℚ,
+  Complex, ℂ, LE, LT, GE, GT, BEq, OfNat, Add, Mul, Pow, Sub, Div, Neg, Inv, Zero, One,
+  HAdd, HMul, HPow, HSub, HDiv, Sup, Inf, Finset, Set, Function, Decidable, Inhabited,
+  Nonempty, ...) is rejected at the declaration parser.
+* Generated build output is rejected unconditionally: any diff path under .lake, or ending
+  in .olean/.ilean/.c/.o/.a/.so/.dylib/.dll, is a hard violation even for maintainers and
+  regardless of protected_files.
+* The kernel-level type audit compares elaborated Expr types (metadata ignored) of
+  declarations present in both base and head inside the sandbox; a short-name-only or
+  host-lake fallback is forbidden. Non-zero axiom-probe exits fail the compile stage.
+* The RosettaLeanMeta extractor rejects a proof-tree whose outer lambda/letE binders yield
+  no structural children: binder stripping is applied before the application-spine walk so
+  enabled characterization (for example amgm_two and id_thm) yields non-empty children.

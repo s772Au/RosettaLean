@@ -255,7 +255,10 @@ def test_bot_lease_parser_picks_latest() -> None:
         IssueComment(id=2, body="/claimed-by @bob until 2026-01-01T12:00:00Z", author="bot",
                      created_at="2026-01-01T00:00:01Z"),
     ]
-    assert ClaimCoordinator._latest_bot_lease(comments) == ("bob", datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc))
+    assert ClaimCoordinator._latest_bot_lease(comments, trusted_bots={"bot"}) == (
+        "bob",
+        datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc),
+    )
     assert LEASE_RE.search(comments[0].body) is not None
     assert CLAIM_LINE_RE.match("/claim w1") is not None
 
@@ -354,3 +357,80 @@ def test_loopback_transport_bypasses_system_http_proxy(mock_server, monkeypatch)
         5.0,
     )
     assert result.status == 200
+
+
+def test_forged_lease_from_untrusted_author_is_ignored() -> None:
+    comments = [
+        IssueComment(id=1, body="/claimed-by @mallory until 2026-01-01T10:00:00Z",
+                     author="mallory", created_at="2026-01-01T00:00:00Z"),
+        IssueComment(id=2, body="/claimed-by @bob until 2026-01-01T12:00:00Z",
+                     author="github-actions[bot]", created_at="2026-01-01T00:00:01Z"),
+    ]
+    assert ClaimCoordinator._latest_bot_lease(comments) == (
+        "bob",
+        datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc),
+    )
+    forged_only = [comments[0]]
+    assert ClaimCoordinator._latest_bot_lease(forged_only) is None
+
+
+def test_release_by_a_passer_by_cannot_clear_another_workers_claim() -> None:
+    comments = [
+        IssueComment(id=1, body="/claim alice-id", author="alice", created_at="2026-01-01T00:00:01Z"),
+        IssueComment(id=2, body="/claim bob-id", author="bob", created_at="2026-01-01T00:00:02Z"),
+        IssueComment(id=3, body="/release alice-id", author="mallory", created_at="2026-01-01T00:00:03Z"),
+    ]
+    now = datetime(2026, 1, 1, 0, 0, 10, tzinfo=timezone.utc)
+    active = ClaimCoordinator._active_claims(comments, now=now)
+    assert sorted(comment.author for comment in active) == ["alice", "bob"]
+    # The real holder can still release their own claim.
+    holder_release = IssueComment(
+        id=4, body="/release alice-id", author="alice", created_at="2026-01-01T00:00:04Z"
+    )
+    active = ClaimCoordinator._active_claims(comments + [holder_release], now=now)
+    assert sorted(comment.author for comment in active) == ["bob"]
+
+
+def test_list_open_issues_paginates_past_one_hundred_entries() -> None:
+    from rosettalean_worker.github import GitHubClient, HttpResult
+
+    calls: list[str] = []
+
+    def transport(method, url, headers, body, timeout):
+        calls.append(url)
+        page = "page=1" in url
+        if page:
+            items = [
+                {
+                    "number": index,
+                    "title": f"issue {index}",
+                    "body": "body",
+                    "labels": [{"name": "status:open"}],
+                    "state": "open",
+                    "user": {"login": "openpolymath-bot"},
+                    "created_at": "2026-01-01T00:00:00Z",
+                }
+                for index in range(100)
+            ]
+        else:
+            items = [
+                {
+                    "number": index,
+                    "title": f"issue {index}",
+                    "body": "body",
+                    "labels": [{"name": "status:open"}],
+                    "state": "open",
+                    "user": {"login": "openpolymath-bot"},
+                    "created_at": "2026-01-01T00:00:00Z",
+                }
+                for index in range(100, 105)
+            ]
+        return HttpResult(200, {}, json.dumps(items))
+
+    client = GitHubClient(
+        GitHubConfig(token="token", api="http://mock.invalid", login="alice"),
+        transport=transport,
+    )
+    issues = client.list_open_issues("OpenPolymath", "openpolymath", limit=10**9)
+    assert len(issues) == 105
+    assert len(calls) == 2

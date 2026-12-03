@@ -66,3 +66,19 @@ binary `.lean` blobs and path traversal; mode-only/empty-file diffs keep their
 | `sandbox.py` | Docker/local compilation backends |
 | `admission.py` | stage orchestration |
 | `gitutil.py` | git CLI helpers (base blobs, blame) |
+
+## Contract v1.1 changes
+
+* The Docker entrypoint custom ignore skips /src/.git and /src/.lake/packages and
+  /src/.lake/build (the old ignore_patterns relative-path pattern never matched), and
+  injects /src/.lake/build/lib/lean plus per-package build/lib/lean into LEAN_PATH so a
+  prebuilt checkout works offline.
+* Axiom audit uses strict full declaration names (no short-name fallback) and treats a
+  non-zero probe exit as failure.
+* The namespace parser pushes each dot segment of namespace Outer.Inner and pops only the
+  matching end segment, so end Inner keeps namespace Outer active.
+* Build artifacts (.lake paths, *.olean, *.ilean, object/binary outputs) are rejected in
+  diff policy even for maintainers; protected_files cannot allow them.
+* admission and rosettalean-verify pr compare elaborated kernel Expr types inside the
+  network-disabled DockerSandbox and require the audit by default (kernel_type_audit
+  records "passed" on success; --no-require-kernel-types is development-only).

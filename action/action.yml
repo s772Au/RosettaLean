@@ -59,6 +59,12 @@ inputs:
     description: Restore the Mathlib build cache (lake exe cache get on a cache miss).
     required: false
     default: "true"
+  extractor-backend:
+    description: >-
+      Proof-DAG extractor backend. "auto" runs the Lean extractor inside the Docker
+      sandbox and falls back to the textual source heuristic; "source" never runs Lean.
+    required: false
+    default: auto
   sandbox:
     description: >-
       Kernel-check backend; only "docker", "auto" and "local" are accepted and
@@ -198,8 +204,20 @@ runs:
         set -euo pipefail
         python "$ACTION_PATH/scripts/resolve_sandbox_image.py"
 
+    - name: Restore Lake cache
+      id: lake-cache
+      if: steps.validate.outputs.mode == 'verify' && inputs.mathlib-cache == 'true'
+      uses: actions/cache@v4
+      with:
+        path: |
+          .lake
+          ~/.elan
+        key: rosettalean-lake-${{ runner.os }}-${{ steps.sandbox_image.outputs.toolchain-hash }}-${{ hashFiles('lean-toolchain', 'lake-manifest.json', 'lakefile.toml', 'lakefile.lean') }}
+        restore-keys: |
+          rosettalean-lake-${{ runner.os }}-
+
     - name: Install pinned Lean toolchain
-      if: steps.validate.outputs.mode == 'verify' && inputs.setup-toolchain == 'true'
+      if: steps.validate.outputs.mode == 'verify' && inputs.setup-toolchain == 'true' && steps.lake-cache.outputs.cache-hit != 'true'
       shell: bash
       run: |
         set -euo pipefail
@@ -215,17 +233,17 @@ runs:
         sh /tmp/elan-init.sh -y --default-toolchain "$(cat lean-toolchain)"
         echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
 
-    - name: Restore Lake cache
-      id: lake-cache
-      if: steps.validate.outputs.mode == 'verify' && inputs.mathlib-cache == 'true' && inputs.setup-toolchain == 'true'
-      uses: actions/cache@v4
-      with:
-        path: |
-          .lake
-          ~/.elan
-        key: rosettalean-lake-${{ runner.os }}-${{ steps.sandbox_image.outputs.toolchain-hash }}-${{ hashFiles('lean-toolchain', 'lake-manifest.json', 'lakefile.toml', 'lakefile.lean') }}
-        restore-keys: |
-          rosettalean-lake-${{ runner.os }}-
+    - name: Ensure cached elan is on PATH
+      if: steps.validate.outputs.mode == 'verify' && inputs.setup-toolchain == 'true' && steps.lake-cache.outputs.cache-hit == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        if command -v lake >/dev/null 2>&1; then
+          exit 0
+        fi
+        if [ -x "$HOME/.elan/bin/lake" ]; then
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+        fi
 
     - name: Fetch Mathlib cache on miss
       if: steps.validate.outputs.mode == 'verify' && inputs.mathlib-cache == 'true' && steps.lake-cache.outputs.cache-hit != 'true'
@@ -266,6 +284,8 @@ runs:
         SANDBOX: ${{ inputs.sandbox }}
         ALLOW_LOCAL: ${{ inputs.allow-local }}
         IMAGE: ${{ steps.sandbox_image.outputs.image }}
+        BASE_SHA: ${{ inputs.base-sha }}
+        REQUIRE_KERNEL_TYPES: "true"
         ACTION_PATH: ${{ github.action_path }}
       run: |
         set -euo pipefail
@@ -279,6 +299,10 @@ runs:
         REPORT_DIR: ${{ inputs.report-dir }}
         CONFIG: ${{ inputs.config }}
         BASE_SHA: ${{ inputs.base-sha }}
+        IMAGE: ${{ steps.sandbox_image.outputs.image }}
+        PR_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+        ISSUE_LABELS: ${{ toJSON(github.event.issue.labels.*.name) }}
+        EXTRACTOR_BACKEND: ${{ inputs.extractor-backend }}
         ACTION_PATH: ${{ github.action_path }}
       run: |
         set -euo pipefail

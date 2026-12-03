@@ -352,6 +352,9 @@ def check_repository(root: str | Path, manifest: Manifest, *, loader: FileLoader
     base = root_path / manifest.theorems_root
     if base.is_dir():
         for doc_file in sorted(base.rglob("*.md")):
+            # Documentation files (README.md and friends) are not paired narratives.
+            if doc_file.name.casefold() in ("readme.md", "index.md", "contributing.md"):
+                continue
             rel = doc_file.relative_to(root_path).as_posix()
             lean_rel = rel[: -len(".md")] + ".lean"
             if load(lean_rel) is not None:

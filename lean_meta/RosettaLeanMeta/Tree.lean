@@ -29,6 +29,19 @@ partial def appSpine (e : Expr) : Expr × List Expr :=
     (head, args ++ [a])
   | _ => (e, [])
 
+/-- Peel leading lambda/let binders from a proof term.
+
+  Real proofs are frequently `fun x => ...` (universally quantified theorems) or
+  `let y := ...; body`; without stripping those binders `appSpine` returns the
+  binder itself with zero arguments and the extracted proof tree has empty
+  `children` (red-team P1-4: `amgm_two` produced no structural subtree). -/
+partial def stripBinders (e : Expr) : Expr :=
+  match e with
+  | .lam _ _ body _ => stripBinders body
+  | .letE _ _ _ body _ => stripBinders body
+  | .mdata _ body => stripBinders body
+  | _ => e
+
 /-- Label for the head of an application spine. -/
 def headLabel (e : Expr) : String :=
   match e with
@@ -48,6 +61,7 @@ def headLabel (e : Expr) : String :=
   without forward declarations (Lean rejects a call to a definition that is
   declared later). -/
 partial def treeNodeJson (e : Expr) (path : String) (depth : Nat) : String :=
+  let e := stripBinders e
   let (head, args) := appSpine e
   let label := headLabel head
   let rec childrenJson (remaining : List Expr) (idx : Nat) : List String :=
@@ -67,6 +81,7 @@ partial def treeNodeJson (e : Expr) (path : String) (depth : Nat) : String :=
 
 /-- Extract the tree and write it to *outPath*. -/
 def rootChildren (e : Expr) : List String :=
+  let e := stripBinders e
   let (_, args) := appSpine e
   let rec go (remaining : List Expr) (idx : Nat) : List String :=
     match remaining with

@@ -321,7 +321,7 @@ class _Handler(BaseHTTPRequestHandler):
             self.state.add_comment(
                 issue["number"],
                 f"/claimed-by @{self.state.claimed_by} until {lease}\n\n<!-- referee bot -->",
-                author="referee-bot",
+                author="github-actions[bot]",
             )
             return
         if first.startswith("/release"):
@@ -333,7 +333,7 @@ class _Handler(BaseHTTPRequestHandler):
                 self.state.add_comment(
                     issue["number"],
                     f"/claimed-by @{previous} until {_iso(-120)}\n\n<!-- referee bot: released -->",
-                    author="referee-bot",
+                    author="github-actions[bot]",
                 )
             self.state.add_comment(
                 issue["number"],
@@ -346,7 +346,7 @@ class _Handler(BaseHTTPRequestHandler):
                 self.state.add_comment(
                     issue["number"],
                     f"/claimed-by @{self.state.claimed_by} until {_iso(self.state.lease_hours * 3600)}\n\n<!-- referee bot -->",
-                    author="referee-bot",
+                    author="github-actions[bot]",
                 )
             return
 

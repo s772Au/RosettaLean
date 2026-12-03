@@ -55,7 +55,7 @@ contribution scoring interact.
 
 ```bash
 python -m pip install -e ".[dev]"
-pytest                                  # 351 tests, no network, no Lean needed
+pytest                                  # 390 tests, no network, no Lean needed
 ```
 
 Local checks on a downstream repository:
@@ -76,7 +76,7 @@ rosettalean-cli status --limit 5
 rosettalean-cli run --issue 42 --verifier-backend local   # claim → verify → PR
 ```
 
-## Frozen contract v1.0
+## Frozen contract v1.1 (additive to v1.0)
 
 RosettaLean and downstream repositories (OpenPolyMath) share one frozen interface,
 normatively specified in [spec/README.md](spec/README.md):
@@ -233,7 +233,7 @@ the trajectory hash that links the proof to its generation evidence.
 ## Development
 
 ```bash
-pytest -q                 # 351 tests; no network, no Docker, no Lean required
+pytest -q                 # 390 tests; no network, no Docker, no Lean required
 cd lean_meta && lake build  # Lean 4.36.0 extractor build (verified under WSL2)
 docker build -t rosettalean/verifier:0.1.0 verifier/
 ```

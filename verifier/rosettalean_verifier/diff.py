@@ -376,6 +376,45 @@ def _pattern_matches(path: str, pattern: str) -> bool:
     return path_cf.startswith(pattern_cf.rstrip("/") + "/")
 
 
+BUILD_ARTIFACT_SUFFIXES = (".olean", ".ilean", ".trace", ".c", ".o", ".a", ".so")
+
+
+def is_build_artifact_path(path: str) -> bool:
+    """True for .lake/ or compiled Lean artifacts (never admitted, even by maintainers)."""
+    normalized = path.replace("\\", "/").strip("/")
+    segments = [segment.casefold() for segment in normalized.split("/")]
+    if any(segment == ".lake" for segment in segments):
+        return True
+    lowered = normalized.casefold()
+    return lowered.endswith(BUILD_ARTIFACT_SUFFIXES)
+
+
+def build_artifact_violations(patches: list[FilePatch], *, file_prefix: str = "") -> list[Violation]:
+    """Hard-coded rejection of generated build outputs and .lake trees."""
+    violations: list[Violation] = []
+    for patch in patches:
+        for path in patch.touched_paths:
+            if not is_build_artifact_path(path):
+                continue
+            violations.append(
+                Violation(
+                    rule="build_artifact_path",
+                    category="path_policy",
+                    severity="error",
+                    message=f"pull request touches generated build output or .lake path {path!r}",
+                    remediation=(
+                        "Build artifacts never belong in a pull request; this rule is not configurable "
+                        "through protected_files and applies to maintainers as well."
+                    ),
+                    file=file_prefix + path,
+                    line=0,
+                    column=0,
+                    snippet=path,
+                )
+            )
+    return violations
+
+
 def symlink_violations(patches: list[FilePatch], *, file_prefix: str = "") -> list[Violation]:
     """Unconditional rejection: a PR may never add or modify a symbolic link."""
     violations: list[Violation] = []
@@ -411,6 +450,7 @@ def protected_file_violations(
     """Return violations for protected-path edits and unsafe path shapes."""
     violations: list[Violation] = []
     violations.extend(symlink_violations(patches, file_prefix=file_prefix))
+    violations.extend(build_artifact_violations(patches, file_prefix=file_prefix))
     for patch in patches:
         if patch.symlink:
             continue

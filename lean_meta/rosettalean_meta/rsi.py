@@ -234,6 +234,16 @@ def _coerce_size(value: Any) -> int:
 # --------------------------------------------------------------------------- #
 # Compression
 # --------------------------------------------------------------------------- #
+def ast_statement_ratio(dag: dict[str, Any]) -> float:
+    """Canonical v1.1 compression metric.
+
+    Per project node the share is `statement_size / (statement_size + proof_size + 1)`;
+    the DAG metric is the mean of those shares. This is the exact implementation
+    behind the `ast_statement_ratio` name frozen in rosettalean.schema.json.
+    """
+    return compression_metric(dag)
+
+
 def compression_metric(dag: dict[str, Any]) -> float:
     """Bounded compression metric of a DAG project layer.
 
@@ -577,6 +587,8 @@ def evaluate_rsi(
     base_status: str | None = None,
     anchors: Iterable[str] | None = None,
     target_ids: Iterable[str] | None = None,
+    applies_to_labels: Iterable[str] | None = None,
+    labels: Iterable[str] | None = None,
 ) -> RsiReport:
     """Evaluate every RSI gate for one DAG and return a structured report.
 
@@ -617,6 +629,15 @@ def evaluate_rsi(
             f"trivial_identity_policy must be one of {TRIVIAL_IDENTITY_POLICIES} (got {policy!r})"
         )
 
+    configured_labels = [str(label) for label in (applies_to_labels or []) if str(label).strip()]
+    active_labels = [str(label) for label in (labels or []) if str(label).strip()]
+    # P1-1: RSI gates are opt-in by PR/issue label. Without labels the caller is
+    # explicitly out of scope only when it supplied an empty list; callers that
+    # pass None keep the historical unconditional behaviour (CLI/tests).
+    in_scope = True
+    if labels is not None and configured_labels:
+        in_scope = bool({label.casefold() for label in active_labels} & {label.casefold() for label in configured_labels})
+
     requested_targets = (
         [str(target) for target in target_ids] if target_ids is not None else None
     )
@@ -627,6 +648,7 @@ def evaluate_rsi(
     # -- compression gain ---------------------------------------------------
     compression: dict[str, Any] = {
         "status": "skipped",
+        "metric": "ast_statement_ratio",
         "formula": "mean over project nodes of statement_size / (statement_size + proof_size + 1)",
         "base_metric": None,
         "head_metric": None,
@@ -799,10 +821,46 @@ def evaluate_rsi(
             )
         )
 
+    scoped_rules = {RULE_COMPRESSION_GAIN, RULE_CROSS_BRANCH_BRIDGE, RULE_HUMAN_ANCHOR_DISTANCE}
+    out_of_scope: list[dict[str, Any]] = []
+    if not in_scope:
+        # P1-1: an ordinary [Prove-Sorry]/[Formalize]/seed PR only receives
+        # informational RSI metrics; it must never be blocked by the scope-bound
+        # gates. The violations are preserved in the report for reviewers.
+        active: list[RsiViolation] = []
+        for violation in violations:
+            if violation.rule in scoped_rules:
+                out_of_scope.append(violation.to_dict() if hasattr(violation, "to_dict") else {
+                    "rule": violation.rule,
+                    "message": violation.message,
+                    "remediation": violation.remediation,
+                    "node_id": violation.node_id,
+                })
+            else:
+                active.append(violation)
+        violations = active
+        for gate in (compression, cross, anchor):
+            if gate.get("status") == "failed":
+                gate["status"] = "informational"
+                gate["scope"] = "out_of_scope"
+        details_scope = {
+            "in_scope": False,
+            "applies_to_labels": configured_labels,
+            "labels": active_labels,
+        }
+    else:
+        details_scope = {
+            "in_scope": True,
+            "applies_to_labels": configured_labels,
+            "labels": active_labels,
+        }
     details: dict[str, Any] = {
         "target": (dag.get("target") or {}).get("name"),
         "target_ids": effective_targets,
         "project_nodes": len(project_layer(dag)),
+        "metric": "ast_statement_ratio",
+        "scope": details_scope,
+        "informational_violations": out_of_scope,
         "config": {
             "min_compression_gain": min_gain,
             "require_cross_branch_bridge": cross_enabled,
@@ -810,6 +868,7 @@ def evaluate_rsi(
             "trivial_identity_policy": policy,
             "base_status": base_status,
             "base_dag_supplied": base_dag is not None,
+            "applies_to_labels": configured_labels,
         },
         "gates": {
             "compression_gain": compression,
@@ -836,6 +895,7 @@ __all__ = [
     "TRIVIAL_PROOF_SIZE_MAX",
     "check_compression_gain",
     "check_cross_branch_bridge",
+    "ast_statement_ratio",
     "check_human_anchor_distance",
     "compression_metric",
     "evaluate_rsi",

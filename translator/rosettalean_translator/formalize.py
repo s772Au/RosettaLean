@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Protocol
@@ -584,7 +585,13 @@ class Formalizer:
 
     def _default_trajectory_path(self, request: FormalizationRequest) -> Path:
         stamp = utc_now().replace(":", "").replace("-", "")
-        base = self.trajectory_dir or Path("trajectories")
+        if self.trajectory_dir is not None:
+            base = self.trajectory_dir
+        else:
+            # P2: never write trajectories into the current/target repository root
+            # just because the caller did not configure a directory.
+            base = Path(tempfile.mkdtemp(prefix="rosettalean-trajectories-"))
+        base.mkdir(parents=True, exist_ok=True)
         name = Path(request.lean_file).stem or request.theorem_id.split(".")[-1]
         return base / f"{name}.{stamp}.jsonl"
 

@@ -83,3 +83,14 @@ Environment overrides exist for CI/containers: `ROSETTALEAN_GITHUB_TOKEN`,
   credentials (Git Data API for one-commit publishing, Contents API fallback);
 * the worker refuses to publish anything its local admission pipeline rejected;
 * workspace directories are removed after each run.
+
+## Contract v1.1 changes
+
+* The worker ClaimCoordinator only accepts /claimed-by leases from
+  [claims].trusted_claim_bots (default github-actions[bot]); forged leases from ordinary
+  accounts are ignored, including for the bot-grace wait.
+* Deterministic /release clears a claim only when the release author is the claim author.
+* GitHub issue and comment listings paginate to the last page, so active-claim caps and the
+  newest lease are computed over the complete timeline.
+* The worker passes require_kernel_types whenever the verifier compiler is the network-denied
+  DockerSandbox, so semantic kernel types are part of the local admission gate.

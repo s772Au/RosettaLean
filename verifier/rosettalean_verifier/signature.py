@@ -181,17 +181,43 @@ def parse_declarations(source: str, *, include_defs: bool = False) -> list[Decla
     tokens = code_tokens(tokenize(source))
     decls: list[Declaration] = []
     # Stack of open scopes; True marks a namespace (which prefixes names),
-    # False marks a section (which does not).
+    # False marks a section (which does not). Dotted namespaces are pushed
+    # segment by segment (namespace Outer.Inner -> [Outer, Inner]) so a bare
+    # "end Inner" only closes the Inner segment and keeps Outer alive.
     scope_stack: list[tuple[str, bool]] = []
-    namespaces: list[str] = []
+
+    def namespace_prefix() -> str:
+        return ".".join(name for name, is_namespace in scope_stack if is_namespace and name)
+
+    def close_scope(target: str | None) -> None:
+        if not scope_stack:
+            return
+        if not target:
+            scope_stack.pop()
+            return
+        normalized = normalize_identifier(target)
+        if "." in normalized:
+            segments = normalized.split(".")
+            if [entry[0] for entry in scope_stack[-len(segments):]] == segments:
+                del scope_stack[-len(segments):]
+                return
+            normalized = segments[0]
+        for index in range(len(scope_stack) - 1, -1, -1):
+            name, _ = scope_stack[index]
+            if name == normalized:
+                del scope_stack[index:]
+                return
+        scope_stack.pop()
+
     i = 0
     while i < len(tokens):
         tok = tokens[i]
         if tok.kind == "ident" and tok.value == "namespace":
             name_idx = i + 1
             if name_idx < len(tokens) and tokens[name_idx].kind == "ident":
-                scope_stack.append((normalize_identifier(tokens[name_idx].value), True))
-                namespaces.append(normalize_identifier(tokens[name_idx].value))
+                raw_name = normalize_identifier(tokens[name_idx].value)
+                for segment in raw_name.split("."):
+                    scope_stack.append((segment, True))
                 i = name_idx + 1
                 continue
             scope_stack.append(("", True))
@@ -203,11 +229,11 @@ def parse_declarations(source: str, *, include_defs: bool = False) -> list[Decla
             continue
         if tok.kind == "ident" and tok.value == "end":
             name_idx = i + 1
-            if scope_stack:
-                _, is_namespace = scope_stack.pop()
-                if is_namespace and namespaces:
-                    namespaces.pop()
-            i = name_idx + 1 if name_idx < len(tokens) and tokens[name_idx].kind == "ident" else i + 1
+            target = None
+            if name_idx < len(tokens) and tokens[name_idx].kind == "ident":
+                target = tokens[name_idx].value
+            close_scope(target)
+            i = name_idx + 1 if target is not None else i + 1
             continue
         if tok.kind == "ident" and (tok.value in _SNAPSHOT_KINDS or (include_defs and tok.value == "def")):
             name_idx = i + 1
@@ -232,7 +258,10 @@ def parse_declarations(source: str, *, include_defs: bool = False) -> list[Decla
             decls.append(
                 Declaration(
                     kind=tok.value,
-                    name=_qualified(namespaces, normalize_identifier(name_tok.value)),
+                    name=_qualified(
+                        namespace_prefix().split(".") if namespace_prefix() else [],
+                        normalize_identifier(name_tok.value),
+                    ),
                     line=tok.line,
                     end_line=last_tok.line,
                     signature_tokens=sig_tokens,

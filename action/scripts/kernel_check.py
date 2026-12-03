@@ -56,22 +56,29 @@ def _fail(stage: dict, message: str, *, code: int = 1) -> int:
     return code
 
 
-def _type_provider():
-    """Return a kernel type provider backed by lean_meta, or None if unavailable."""
+def _sandbox_type_provider(compiler):
+    """Kernel type provider that elaborates base/head code inside Docker only."""
+    extract = getattr(compiler, "kernel_type_signature", None)
+    if not callable(extract) or not getattr(compiler, "network_enforced", False):
+        return None
     try:
-        from rosettalean_meta.driver import kernel_type_signature
-    except Exception:  # noqa: BLE001 - import failure means no Lean backend
+        from rosettalean_meta.driver import ensure_lean_meta
+
+        meta_lib = ensure_lean_meta()
+    except Exception:  # noqa: BLE001 - trusted toolchain package unavailable
         return None
 
     def provider(relative: str, source: str, name: str):
-        return kernel_type_signature(ROOT, relative, source, name)
+        return extract(ROOT, relative, source, name, meta_lib_dir=meta_lib)
 
     return provider
 
 
-def _kernel_type_diagnostics(targets: list[str], require: bool) -> list[dict]:
+def _kernel_type_diagnostics(
+    targets: list[str], require: bool, compiler
+) -> tuple[list[dict], bool]:
     diagnostics: list[dict] = []
-    provider = _type_provider()
+    provider = _sandbox_type_provider(compiler)
     base_sha = os.environ.get("BASE_SHA", "").strip()
     if provider is None:
         if require:
@@ -80,12 +87,15 @@ def _kernel_type_diagnostics(targets: list[str], require: bool) -> list[dict]:
                     "severity": "error",
                     "file": "",
                     "line": 0,
-                    "message": "kernel type audit required but the lean_meta backend could not be imported",
+                    "message": (
+                        "kernel type audit required but no sandboxed Lean backend is available; "
+                        "host lake execution of PR-head code is forbidden"
+                    ),
                 }
             )
-        return diagnostics
+        return diagnostics, False
     if not base_sha:
-        return diagnostics
+        return diagnostics, False
     for relative in targets:
         head_source = head_loader(relative)
         base_source = base_loader(relative)
@@ -126,7 +136,7 @@ def _kernel_type_diagnostics(targets: list[str], require: bool) -> list[dict]:
                     "message": f"kernel type audit crashed: {type(exc).__name__}: {exc}",
                 }
             )
-    return diagnostics
+    return diagnostics, True
 
 
 def main() -> int:
@@ -222,8 +232,12 @@ def main() -> int:
     if not stage["network_enforced"]:
         stage["warning"] = "local backend: network isolation was not enforced"
 
-    type_diagnostics = _kernel_type_diagnostics(targets, require_types)
-    stage["kernel_type_audit"] = "checked" if type_diagnostics else "unavailable"
+    type_diagnostics, type_executed = _kernel_type_diagnostics(targets, require_types, compiler)
+    if type_executed:
+        has_error = any(d.get("severity") == "error" for d in type_diagnostics)
+        stage["kernel_type_audit"] = "failed" if has_error else "passed"
+    else:
+        stage["kernel_type_audit"] = "unavailable"
     stage["diagnostics"].extend(type_diagnostics)
 
     try:

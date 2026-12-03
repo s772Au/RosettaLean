@@ -36,11 +36,12 @@ def test_docker_argv_has_all_isolation_flags() -> None:
     assert "--cap-drop=ALL" in argv
     assert "--security-opt=no-new-privileges" in argv
     assert any(part.endswith(":/src:ro") for part in argv)
-    assert "--tmpfs=/tmp:rw,noexec,nosuid,size=512m" in argv
-    assert "--tmpfs=/work:rw,exec,nosuid,size=2g" in argv
+    assert "--tmpfs=/tmp:rw,noexec,nosuid,size=512m,mode=1777" in argv
+    assert "--tmpfs=/work:rw,exec,nosuid,size=2g,mode=1777" in argv
     assert argv[-1] == "theorems/number_theory/x.lean"
     assert "rosettalean/verifier:test" in argv
-    assert "/usr/local/bin/rosettalean-entrypoint" in argv
+    assert "/usr/local/bin/rosettalean-entrypoint" not in argv
+    assert any(part == "rosettalean/verifier:test" for part in argv)
 
 
 def test_docker_unavailable_without_binary(monkeypatch) -> None:

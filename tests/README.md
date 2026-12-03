@@ -5,7 +5,7 @@ Docker and without a Lean toolchain** (the Lean build test skips itself when `la
 is absent).
 
 ```bash
-pytest -q                 # 351 tests, ~35s
+pytest -q                 # 390 tests, ~40s (1 skipped when Lean is absent)
 pytest tests/test_preflight.py -q -k forbidden
 ```
 

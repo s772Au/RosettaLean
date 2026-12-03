@@ -24,6 +24,7 @@ from rosettalean_meta.scoring import AttributionConfig, score_dag
 from rosettalean_meta.source_extract import collect_declarations, extract_dag_from_source
 from rosettalean_verifier.diff import parse_diff
 from rosettalean_verifier.frontmatter import parse_frontmatter_text
+from rosettalean_verifier.sandbox import DockerSandbox, SandboxConfig
 from rosettalean_verifier.signature import parse_declarations
 
 from common import (  # noqa: E402
@@ -84,6 +85,20 @@ def _node_module(node: dict, index: dict) -> str | None:
     if local is not None:
         return str(local.module)
     return None
+
+
+def _event_labels() -> list[str]:
+    """PR/issue labels from the workflow event, used to scope the RSI gates."""
+    raw = os.environ.get("PR_LABELS") or os.environ.get("ISSUE_LABELS") or ""
+    if not raw.strip():
+        return []
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        parsed = None
+    if isinstance(parsed, list):
+        return [str(label) for label in parsed if str(label).strip()]
+    return [part.strip() for part in raw.replace("\n", ",").split(",") if part.strip()]
 
 
 def _compute_rsi_anchors(dag: dict, manifest, target_files: list[str], index: dict) -> list[str]:
@@ -210,6 +225,37 @@ def main() -> int:
         return 0
 
     backend = os.environ.get("EXTRACTOR_BACKEND", "auto") or "auto"
+    # P0-1: PR-head Lean code is never executed on the host runner. The Lean
+    # backend only runs through the network-disabled DockerSandbox; otherwise we
+    # fall back to the (purely textual) source heuristic.
+    sandbox = None
+    if backend in ("auto", "lean"):
+        config = SandboxConfig.from_manifest(manifest)
+        image = os.environ.get("IMAGE", "").strip()
+        if image:
+            config.image = image
+        docker = DockerSandbox(config)
+        if docker.available():
+            sandbox = docker
+        elif backend == "lean":
+            report["ok"] = False
+            report["violations"].append(
+                {
+                    "rule": "sandbox_unavailable",
+                    "message": "Lean DAG extraction requires the Docker sandbox; host lake execution of PR code is forbidden",
+                    "remediation": "Build the verifier image or set EXTRACTOR_BACKEND=source explicitly.",
+                }
+            )
+            path = write_json("attribution.json", report)
+            emit("attribution", str(path))
+            summary("### RosettaLean attribution\n\nFAIL: Docker sandbox unavailable for Lean extraction.")
+            print("attribution failed: docker sandbox required for Lean extraction")
+            return 1
+        else:
+            backend = "source"
+            report["warnings"].append(
+                "docker sandbox unavailable: using the textual source heuristic instead of host Lean execution"
+            )
     dags = []
     for path in lean_targets:
         head_source = head_loader(path)
@@ -229,6 +275,7 @@ def main() -> int:
                     backend=backend,
                     theorems_root=manifest.theorems_root,
                     toolchain=manifest.toolchain,
+                    sandbox=sandbox,
                 )
             except Exception as exc:  # noqa: BLE001 - attribution is advisory
                 report["warnings"].append(f"extraction failed for {root}: {exc}")
@@ -306,6 +353,8 @@ def main() -> int:
             base_dag=base_dag,
             base_status=base_status,
             anchors=anchors,
+            applies_to_labels=manifest.rsi_applies_to_labels,
+            labels=_event_labels(),
         )
     except RsiError as exc:
         report["rsi"] = {

@@ -44,10 +44,16 @@ def test_lakefile_declares_the_library() -> None:
 
 
 @pytest.mark.skipif(shutil.which("lake") is None, reason="Lean toolchain not installed")
-def test_lean_package_builds(tmp_path) -> None:
+def test_lean_package_builds_in_an_isolated_copy(tmp_path) -> None:
+    work = tmp_path / "lean_meta"
+    shutil.copytree(
+        LEAN_META,
+        work,
+        ignore=shutil.ignore_patterns(".lake", "__pycache__", "lake-manifest.json"),
+    )
     process = subprocess.run(
         ["lake", "build"],
-        cwd=str(LEAN_META),
+        cwd=str(work),
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -55,3 +61,5 @@ def test_lean_package_builds(tmp_path) -> None:
         timeout=1800,
     )
     assert process.returncode == 0, process.stdout[-4000:] + process.stderr[-4000:]
+    # The source checkout must stay clean: build artifacts only in the temp copy.
+    assert not (LEAN_META / ".lake").exists()

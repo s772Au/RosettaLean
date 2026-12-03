@@ -1,14 +1,21 @@
 """Contract v1.0 mode `claim-gc`: garbage-collect stale referee-bot leases.
 
 Run on a schedule (or workflow_dispatch). Every open issue carrying the claimed
-label is inspected; the newest lease comment on its timeline decides ownership:
+label is inspected; the newest **trusted** lease comment on its timeline decides
+ownership:
 
 * a well-formed `/claimed-by @login until <ISO8601>` comment is expired when the
   `until` instant has passed, or when the comment itself is older than
   `[claims].ttl_hours` (a lease may never outlive its TTL);
-* a malformed lease (a `/claimed-by` comment whose `until` cannot be parsed) is
-  expired from the comment timestamp once it is older than the TTL, so a broken
-  lease can never pin an issue forever.
+* a malformed lease (a trusted `/claimed-by` comment whose `until` cannot be
+  parsed) is expired from the comment timestamp once it is older than the TTL,
+  so a broken lease can never pin an issue forever.
+
+Only comments authored by a login in `[claims].trusted_claim_bots` (default
+`["github-actions[bot]"]`) are leases. A `/claimed-by` comment written by any
+other account is forged and is ignored: it can neither extend an expired lease
+nor pin an issue forever, and a forged-only timeline is reported as "no trusted
+lease" instead of being expired underneath the attacker.
 
 An expired issue gets the claimed label removed and a `/release` comment posted
 with the expired history and an explanation. The run is idempotent: labels are
@@ -30,6 +37,10 @@ from rosettalean_worker.github import GitHubClient, GitHubError, Issue, IssueCom
 
 from common import load_manifest, summary, write_json
 
+DEFAULT_TRUSTED_CLAIM_BOTS = ["github-actions[bot]"]
+# The worker GitHubClient pages until a short page when the limit is very large;
+# a hard-coded item cap here would silently skip claimed issues on busy repos.
+UNBOUNDED = sys.maxsize
 LEASE_RE = re.compile(
     r"^/claimed-by @([A-Za-z0-9_.-]+) until ([0-9T:\-+Z.]+)\s*$",
     re.MULTILINE,
@@ -62,6 +73,49 @@ def parse_iso(value: str) -> datetime | None:
     return parsed.astimezone(timezone.utc)
 
 
+def trusted_claim_bots(manifest: Any) -> list[str]:
+    """The `[claims].trusted_claim_bots` allow-list (default `github-actions[bot]`).
+
+    Read straight off `manifest.raw` so claim.py and claim_gc.py agree on the
+    same protocol contract; an empty allow-list falls back to the default so a
+    misconfiguration can never trust every commenter.
+    """
+    raw = getattr(manifest, "raw", None)
+    claims = raw.get("claims") if isinstance(raw, dict) else None
+    configured: Any = (
+        claims.get("trusted_claim_bots", DEFAULT_TRUSTED_CLAIM_BOTS)
+        if isinstance(claims, dict)
+        else DEFAULT_TRUSTED_CLAIM_BOTS
+    )
+    if isinstance(configured, str):
+        configured = [configured]
+    if not isinstance(configured, (list, tuple)):
+        configured = DEFAULT_TRUSTED_CLAIM_BOTS
+    bots = [str(bot).strip() for bot in configured if str(bot).strip()]
+    return bots or list(DEFAULT_TRUSTED_CLAIM_BOTS)
+
+
+def trusted_set(bots: list[str]) -> set[str]:
+    return {bot.casefold() for bot in bots}
+
+
+def is_trusted_author(comment: IssueComment, trusted: set[str]) -> bool:
+    author = (getattr(comment, "author", "") or "").strip().casefold()
+    return author in trusted
+
+
+def forged_lease_count(comments: list[IssueComment], trusted: set[str]) -> int:
+    """Count `/claimed-by` comments by untrusted authors (forged leases)."""
+    count = 0
+    for comment in comments:
+        if is_trusted_author(comment, trusted):
+            continue
+        body = comment.body or ""
+        if LEASE_RE.search(body) is not None or MALFORMED_LEASE_RE.search(body) is not None:
+            count += 1
+    return count
+
+
 class Lease:
     """The newest leaf of the lease timeline for one issue."""
 
@@ -85,10 +139,12 @@ def _created_at(comment: IssueComment) -> datetime | None:
     return parse_iso(comment.created_at or "")
 
 
-def latest_lease(comments: list[IssueComment]) -> Lease | None:
-    """Newest lease comment by comment id, well-formed or malformed."""
+def latest_lease(comments: list[IssueComment], trusted: set[str]) -> Lease | None:
+    """Newest trusted lease comment by comment id, well-formed or malformed."""
     latest: Lease | None = None
     for comment in comments:
+        if not is_trusted_author(comment, trusted):
+            continue
         body = comment.body or ""
         match = LEASE_RE.search(body)
         if match is not None:
@@ -192,7 +248,10 @@ def _finish(report: dict[str, Any]) -> int:
         f"* expired and released: {report['expired']}",
         f"* still active: {report['kept']}",
         f"* TTL: {report['ttl_hours']}h",
+        f"* trusted lease bots: {', '.join(report.get('trusted_claim_bots') or []) or '(none)'}",
     ]
+    if report.get("ignored_forged_leases"):
+        lines.append(f"* forged /claimed-by comments ignored: {report['ignored_forged_leases']}")
     for detail in report["details"]:
         if detail.get("action") == "label_removed":
             lines.append(f"* #{detail['issue']}: released @{detail['login']} ({detail['reason']})")
@@ -224,6 +283,8 @@ def main() -> int:
         "kept": 0,
         "ttl_hours": None,
         "label": "",
+        "trusted_claim_bots": [],
+        "ignored_forged_leases": 0,
         "details": [],
         "warnings": [],
         "errors": [],
@@ -247,14 +308,17 @@ def main() -> int:
 
         claim_label = manifest.claim_label
         ttl_hours = float(manifest.claim_timeout_hours)
+        bots = trusted_claim_bots(manifest)
+        trusted = trusted_set(bots)
         report["label"] = claim_label
         report["ttl_hours"] = ttl_hours
+        report["trusted_claim_bots"] = bots
         owner, _, name = repository.partition("/")
         api = (os.environ.get("GITHUB_API_URL") or "https://api.github.com").strip() or "https://api.github.com"
         client = GitHubClient(GitHubConfig(token=token, api=api), retries=2, backoff_seconds=0.5)
 
         try:
-            issues = client.list_open_issues(owner, name, labels=[claim_label], limit=200)
+            issues = client.list_open_issues(owner, name, labels=[claim_label], limit=UNBOUNDED)
         except GitHubError as exc:
             report["errors"].append(f"cannot list open claimed issues: {exc}")
             return _finish(report)
@@ -263,19 +327,26 @@ def main() -> int:
         now = utc_now()
         for issue in issues:
             try:
-                comments = client.list_comments(owner, name, issue.number)
+                comments = client.list_comments(owner, name, issue.number, limit=UNBOUNDED)
             except GitHubError as exc:
                 report["errors"].append(f"cannot read comments of #{issue.number}: {exc}")
                 continue
-            lease = latest_lease(comments)
+            forged = forged_lease_count(comments, trusted)
+            report["ignored_forged_leases"] += forged
+            lease = latest_lease(comments, trusted)
             if lease is None:
+                detail = "no trusted /claimed-by lease comment"
+                if forged:
+                    detail += f"; {forged} forged /claimed-by comment(s) ignored"
                 report["warnings"].append(
-                    f"#{issue.number} has the {claim_label!r} label but no /claimed-by comment;"
+                    f"#{issue.number} has the {claim_label!r} label but {detail};"
                     " left untouched for manual review"
                 )
                 report["kept"] += 1
                 continue
             should_expire, reason = expiry(lease, ttl_hours, now)
+            if forged:
+                reason += f"; {forged} forged /claimed-by comment(s) ignored"
             if should_expire:
                 _expire_issue(report, client, owner, name, issue, lease, reason, claim_label)
             else:

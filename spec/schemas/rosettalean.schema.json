@@ -99,6 +99,12 @@
           "maximum": 100,
           "default": 3,
           "description": "Concurrency cap enforced by the claim referee."
+        },
+        "trusted_claim_bots": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "default": ["github-actions[bot]"],
+          "description": "Accounts whose /claimed-by lease comments are authoritative; forged leases from any other account are ignored."
         }
       }
     },
@@ -107,6 +113,18 @@
       "additionalProperties": false,
       "description": "Refactor / synthesis integrity gates (anti-mediocrity).",
       "properties": {
+        "applies_to_labels": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "default": ["type:conjecture-rsi", "type:refactor-compress"],
+          "description": "RSI gates only bind pull requests (or their linked issues) carrying one of these labels; ordinary prove/formalize/seed PRs only get informational metrics."
+        },
+        "compression_metric": {
+          "type": "string",
+          "const": "ast_statement_ratio",
+          "default": "ast_statement_ratio",
+          "description": "Canonical compression metric: statement_size / (statement_size + proof_size + 1) per project node."
+        },
         "min_compression_gain": {
           "type": "number",
           "minimum": 0,

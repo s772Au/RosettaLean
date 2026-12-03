@@ -374,8 +374,26 @@ class AdmissionPipeline:
             if text is not None:
                 sources[rel] = text
         axiom_targets = axiom_targets_for_sources(sources)
-        kernel_types = self._kernel_type_violations(targets, sources)
-        violations: list[Violation] = list(kernel_types)
+        violations: list[Violation] = []
+        provider = self.ctx.type_provider
+        if provider is None:
+            provider = self._sandbox_type_provider(compiler)
+        if provider is None and self.ctx.require_kernel_types:
+            violations.append(
+                Violation(
+                    rule="kernel_type_unavailable",
+                    category="conformance",
+                    severity="error",
+                    message="kernel-level type audit is required but no sandboxed Lean backend is available",
+                    remediation="Use the Docker sandbox (network-denied) so elaborated types can be compared inside the container.",
+                    file=targets[0],
+                    line=0,
+                    column=0,
+                    snippet="",
+                )
+            )
+        kernel_types = self._kernel_type_violations(targets, sources, provider)
+        violations.extend(kernel_types)
         try:
             result = compiler.compile(self.ctx.root, targets, axiom_targets=axiom_targets)
         except SandboxUnavailable as exc:
@@ -454,11 +472,40 @@ class AdmissionPipeline:
                 "axiom_targets": axiom_targets,
                 "axiom_audit": result.axiom_audit,
                 "sorry_warnings": result.sorry_warnings,
-                "kernel_types": "checked" if kernel_types or self.ctx.type_provider else "unavailable",
+                "kernel_types": "checked" if provider is not None else "unavailable",
             },
         )
 
-    def _kernel_type_violations(self, targets: Sequence[str], sources: dict[str, str]) -> list[Violation]:
+    def _sandbox_type_provider(self, compiler) -> Callable[[str, str, str], dict | None] | None:
+        """Build a kernel type provider backed by the containerised Lean backend."""
+        extract = getattr(compiler, "kernel_type_signature", None)
+        if not callable(extract) or not getattr(compiler, "network_enforced", False):
+            # Host Lean must never elaborate untrusted PR-head code.
+            return None
+        try:
+            from rosettalean_meta.driver import ensure_lean_meta
+
+            meta_lib = ensure_lean_meta()
+        except Exception:  # noqa: BLE001 - no trusted toolchain on this machine
+            return None
+
+        def provider(relative: str, source: str, name: str) -> dict | None:
+            return extract(
+                self.ctx.root,
+                relative,
+                source,
+                name,
+                meta_lib_dir=meta_lib,
+            )
+
+        return provider
+
+    def _kernel_type_violations(
+        self,
+        targets: Sequence[str],
+        sources: dict[str, str],
+        provider: Callable[[str, str, str], dict | None] | None,
+    ) -> list[Violation]:
         """Compare elaborated constant types between base and head revisions.
 
         Token-level statement pinning is necessary but not sufficient: shadowing
@@ -466,7 +513,6 @@ class AdmissionPipeline:
         different type. When a Lean-backed type provider is available we compare
         the canonical elaborated `ConstantInfo.type` trees instead.
         """
-        provider = self.ctx.type_provider
         if provider is None:
             return []
         if not self.ctx.base_rev:
@@ -631,6 +677,7 @@ def run_admission(
     rule_set: RuleSet | None = None,
     attribution_check: ViolationHook | None = None,
     compiler: Compiler | None = None,
+    require_kernel_types: bool = False,
 ) -> AdmissionReport:
     """Convenience entry point used by the CLI, the Action and the worker."""
     manifest = Manifest.load(manifest_path) if manifest_path else Manifest.find(root)
@@ -649,6 +696,7 @@ def run_admission(
         rule_set=rule_set or RuleSet(),
         attribution_check=attribution_check,
         compiler=compiler,
+        require_kernel_types=require_kernel_types,
     )
     return pipeline.run()
 
