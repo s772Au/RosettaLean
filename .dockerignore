@@ -1,0 +1,20 @@
+# Root-context build for verifier/Dockerfile. Only the Trusted toolchain sources
+# and the verifier entrypoint are needed; never ship the repository history or
+# the test/tooling trees into the image.
+.git
+.github
+tests
+docs
+action
+worker
+translator
+spec
+papers
+trajectories
+**/.lake
+**/__pycache__
+**/*.olean
+**/*.ilean
+lean_meta/rosettalean_meta
+README.md
+AUTHORS.md

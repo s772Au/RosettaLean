@@ -49,7 +49,7 @@ trusted_claim_bots = ["github-actions[bot]"]
 
 # v1.0 contract: refactor/synthesis integrity gates (anti-mediocrity).
 [rsi]
-applies_to_labels = ["type:conjecture-rsi", "type:refactor-compress"]
+applies_to_labels = ["task:conjecture-rsi", "task:refactor-compress"]
 compression_metric = "ast_statement_ratio"
 min_compression_gain = 0.15
 require_cross_branch_bridge = true
@@ -70,7 +70,7 @@ include_joint_attribution = true
 
 [verifier]
 compile_timeout_seconds = 900
-memory_limit = "4g"
+memory_limit = "8g"
 cpu_limit = 2.0
 pids_limit = 256
 docker_image = "rosettalean/verifier:0.1.0"

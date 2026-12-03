@@ -252,3 +252,17 @@ network-denied container.
   `network_enforced: false` and maintainers should treat it as such.
 * Attribution sync regenerates committed artifacts; review the resulting diff
   before pushing (the workflow must not be granted push rights it does not need).
+
+## Round-3 runtime close-out
+
+* The Docker image is built with the repository root as context:
+  docker build -f ACTION_PATH/../verifier/Dockerfile ... ACTION_PATH/...
+  so lean_meta/ can be copied and prebuilt into the image.
+* Host elan installation downloads the pinned v4.5.0 elan-init.sh and verifies its
+  SHA256 (sha256sum or shasum fallback), matching verifier/Dockerfile.
+* After the Lake cache restore and lake exe cache get, a dedicated step runs
+  chmod -R a+rX .lake so UID 1000 can read all cached oleans.
+* Attribution receives PR_BODY, PR_NUMBER, REPOSITORY, TOKEN, GITHUB_API_URL and
+  VERIFY_ATTRIBUTION; linked Closes/Fixes/Resolves issue labels are read through the
+  read-only API and joined into the RSI label scope.
+* RSI default labels are task:conjecture-rsi and task:refactor-compress.

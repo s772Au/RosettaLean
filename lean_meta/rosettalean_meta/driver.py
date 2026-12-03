@@ -343,7 +343,7 @@ def extract_with_sandbox(
     lean_file: str,
     lean_name: str,
     local_names: list[str],
-    meta_lib_dir: str | Path,
+    meta_lib_dir: str | Path | None = None,
     timeout: float = 900.0,
     theorems_root: str = "theorems",
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
@@ -378,7 +378,7 @@ def kernel_type_signature_with_sandbox(
     lean_file: str,
     source_text: str,
     lean_name: str,
-    meta_lib_dir: str | Path,
+    meta_lib_dir: str | Path | None = None,
     timeout: float = 300.0,
 ) -> dict[str, Any] | None:
     """Kernel elaborated type produced by a sandboxed `#rosettalean_type` probe."""
@@ -426,7 +426,15 @@ def extract_artifacts(
             from rosettalean_verifier.sandbox import SandboxError, SandboxUnavailable
 
             if meta_lib_dir is None:
-                meta_lib_dir = ensure_lean_meta()
+                try:
+                    meta_lib_dir = ensure_lean_meta()
+                except LeanMetaUnavailable as exc:
+                    # Pure Docker deployments have no host lake: the image ships
+                    # RosettaLeanMeta at /opt/rosettalean_meta, so extraction can
+                    # still run entirely inside the container.
+                    warnings.append(
+                        f"host RosettaLeanMeta unavailable ({exc}); using the copy baked into the image"
+                    )
             dag, tree = extract_with_sandbox(
                 sandbox,
                 project_root=root_path,

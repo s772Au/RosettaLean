@@ -1,0 +1,321 @@
+"""Round-3 red-team close-out regression suite."""
+
+from __future__ import annotations
+
+import importlib
+import importlib.util
+import json
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+BT = chr(96)
+
+
+def _entrypoint_module():
+    path = ROOT / "verifier" / "docker" / "entrypoint.py"
+    spec = importlib.util.spec_from_file_location("rosettalean_entrypoint_round3", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _action_script(name):
+    scripts = ROOT / "action" / "scripts"
+    if str(scripts) not in __import__("sys").path:
+        __import__("sys").path.insert(0, str(scripts))
+    return importlib.import_module(name)
+
+
+def _sandbox_module():
+    return importlib.import_module("rosettalean_verifier.sandbox")
+
+
+# --------------------------------------------------------------------------- #
+# P0-A: symlink policy, sorry regex, git safe.directory, permissions, memory
+# --------------------------------------------------------------------------- #
+def test_find_symlink_allows_official_lake_cache_but_not_source_or_lake_links(tmp_path, monkeypatch) -> None:
+    entrypoint = _entrypoint_module()
+    root = tmp_path / "src"
+    (root / "src").mkdir(parents=True)
+    (root / "src" / "evil.lean").write_text("theorem x : True := trivial\n", encoding="utf-8")
+    (root / ".lake" / "packages" / "batteries" / "docs").mkdir(parents=True)
+    (root / ".lake" / "build").mkdir(parents=True)
+
+    links: set[str] = set()
+
+    def fake_islink(path):
+        return str(Path(path)).replace("\\", "/") in links
+
+    monkeypatch.setattr(entrypoint.os.path, "islink", fake_islink)
+    links.add(str(root / ".lake" / "packages" / "batteries" / "docs" / "README.md").replace("\\", "/"))
+    assert entrypoint._find_symlink(str(root)) is None
+    link = root / "src" / "evil.lean"
+    links.add(str(link).replace("\\", "/"))
+    assert Path(entrypoint._find_symlink(str(root)) or "").as_posix() == "src/evil.lean"
+    links.remove(str(link).replace("\\", "/"))
+    links.add(str(root / ".lake").replace("\\", "/"))
+    assert entrypoint._find_symlink(str(root)) == ".lake"
+    links.remove(str(root / ".lake").replace("\\", "/"))
+    links.add(str(root / ".lake" / "packages").replace("\\", "/"))
+    assert entrypoint._find_symlink(str(root)) == ".lake/packages"
+
+
+def test_sorry_regex_matches_backtick_lean_436_format() -> None:
+    sandbox = _sandbox_module()
+    entrypoint = _entrypoint_module()
+    samples = [
+        "declaration uses " + BT + "sorry" + BT,
+        "declaration uses 'sorry'",
+        'declaration uses "sorry"',
+    ]
+    for sample in samples:
+        assert sandbox.SORRY_WARNING_RE.search(sample)
+        assert entrypoint.SORRY_WARNING_RE.search(sample)
+    assert sandbox.SORRY_WARNING_RE.search("declaration uses sorry") is None
+
+
+def test_container_environment_has_git_safe_directory() -> None:
+    sandbox = _sandbox_module()
+    config = sandbox.SandboxConfig(image="rosettalean/verifier:test")
+    argv = sandbox.DockerSandbox(config).build_argv("/tmp/repo", ["x.lean"])
+    assert "GIT_CONFIG_COUNT=1" in argv
+    assert "GIT_CONFIG_KEY_0=safe.directory" in argv
+    assert "GIT_CONFIG_VALUE_0=*" in argv
+    extract = sandbox.DockerSandbox(config).build_extract_argv(
+        "/tmp/repo", ["probe.lean"], out_dir="/tmp/out", meta_lib_dir=None
+    )
+    assert "GIT_CONFIG_KEY_0=safe.directory" in " ".join(extract)
+    assert "/deps/lean_meta" not in " ".join(extract)
+
+
+def test_sandbox_uses_image_meta_when_no_host_lake(tmp_path, monkeypatch) -> None:
+    from rosettalean_verifier.admission import AdmissionContext, AdmissionPipeline
+    from rosettalean_verifier.manifest import Manifest
+
+    import rosettalean_meta.driver as meta_driver
+    from helpers import LEAN_MODULE, LEAN_MODULE_PROVED, commit_all, init_git_repo, manifest_text, unified_diff, write_repo
+
+    seen = {"meta_lib_dir": "sentinel"}
+
+    class FakeDocker:
+        network_enforced = True
+
+        def available(self) -> bool:
+            return True
+
+        def kernel_type_signature(self, repo_root, relative, source, name, *, meta_lib_dir=None, timeout=None):
+            seen["meta_lib_dir"] = meta_lib_dir
+            return {"k": "const", "n": "Nat"}
+
+        def compile(self, repo_root, files, *, timeout=None, axiom_targets=None):
+            return _sandbox_module().CompileResult(
+                ok=True, exit_code=0, stdout="", stderr="", duration_s=0.01,
+                diagnostics=[], backend="docker-fake", network_enforced=True,
+            )
+
+    def no_meta():
+        raise meta_driver.LeanMetaUnavailable("lake is not installed")
+
+    monkeypatch.setattr(meta_driver, "ensure_lean_meta", no_meta)
+    repo = write_repo(
+        tmp_path / "repo",
+        {"theorems/number_theory/primes.lean": LEAN_MODULE},
+        manifest=manifest_text(),
+    )
+    init_git_repo(repo)
+    commit_all(repo, "base")
+    (repo / "theorems/number_theory/primes.lean").write_text(LEAN_MODULE_PROVED, encoding="utf-8")
+    manifest = Manifest.load(repo / "rosettalean.toml")
+    pipeline = AdmissionPipeline(
+        AdmissionContext(
+            root=repo.resolve(),
+            manifest=manifest,
+            diff_text=unified_diff("theorems/number_theory/primes.lean", LEAN_MODULE, LEAN_MODULE_PROVED),
+            base_rev="HEAD",
+            changed_files=["theorems/number_theory/primes.lean"],
+            strict=False,
+            compiler=FakeDocker(),
+            require_kernel_types=True,
+        )
+    )
+    report = pipeline.run()
+    kernel = report.stage("kernel_check")
+    assert kernel is not None
+    assert kernel.details["kernel_types"] == "checked"
+    assert seen["meta_lib_dir"] is None
+
+
+def test_olean_permission_error_has_actionable_hint() -> None:
+    sandbox = _sandbox_module()
+    entrypoint = _entrypoint_module()
+    output = "error: cannot read file '.lake/build/lib/lean/Mathlib/X.olean': Permission denied"
+    assert "chmod -R a+rX .lake" in sandbox._permission_hint(output)
+    assert "chmod -R a+rX .lake" in entrypoint._permission_hint(
+        [{"stdout": "", "stderr": output}]
+    )
+    assert sandbox._permission_hint("error: unknown identifier") == ""
+
+
+def test_default_memory_limit_is_8g() -> None:
+    sandbox = _sandbox_module()
+    assert sandbox.SandboxConfig().memory_limit == "8g"
+    example = (ROOT / "spec" / "rosettalean.example.toml").read_text(encoding="utf-8")
+    assert 'memory_limit = "8g"' in example
+    schema = (ROOT / "spec" / "schemas" / "rosettalean.schema.json").read_text(encoding="utf-8")
+    assert '"default": "8g"' in schema
+
+
+# --------------------------------------------------------------------------- #
+# P1-B: image-baked RosettaLeanMeta / root build context
+# --------------------------------------------------------------------------- #
+def test_dockerfile_bakes_rosettalean_meta_and_uses_root_context() -> None:
+    text = (ROOT / "verifier" / "Dockerfile").read_text(encoding="utf-8")
+    assert "COPY lean_meta/ /opt/rosettalean_meta" in text
+    assert "lake build RosettaLeanMeta" in text
+    assert "chmod -R a+rX /opt/rosettalean_meta" in text
+    assert "COPY verifier/docker/entrypoint.py" in text
+    assert "COPY docker/entrypoint.py" not in text
+    dockerignore = (ROOT / ".dockerignore").read_text(encoding="utf-8")
+    assert ".git" in dockerignore
+    action = (ROOT / "action" / "action.yml").read_text(encoding="utf-8")
+    assert "-f \"$ACTION_PATH/../verifier/Dockerfile\"" in action
+    assert "\"$ACTION_PATH/..\"" in action
+
+
+# --------------------------------------------------------------------------- #
+# P1-A: RSI labels and linked issues
+# --------------------------------------------------------------------------- #
+def test_linked_issue_labels_drive_rsi_scope(monkeypatch) -> None:
+    attribution = _action_script("attribution")
+    calls: list[list[int]] = []
+
+    def fake_fetch(numbers):
+        calls.append(list(numbers))
+        return ["task:conjecture-rsi"]
+
+    monkeypatch.setattr(attribution, "_fetch_issue_labels", fake_fetch)
+    monkeypatch.setenv("PR_BODY", "This PR Closes #42 and fixes #43. Resolves #42")
+    monkeypatch.setenv("PR_LABELS", "[]")
+    monkeypatch.delenv("ISSUE_LABELS", raising=False)
+    labels = attribution._event_labels()
+    assert calls == [[42, 43]]
+    assert "task:conjecture-rsi" in labels
+
+
+def test_linked_issue_regex_parsing() -> None:
+    attribution = _action_script("attribution")
+    assert attribution._linked_issue_numbers("Closes #7") == [7]
+    assert attribution._linked_issue_numbers("fixes #8, resolves #9") == [8, 9]
+    assert attribution._linked_issue_numbers("closes nothing") == []
+
+
+def test_manifest_and_schema_default_to_task_labels() -> None:
+    schema = json.loads((ROOT / "spec" / "schemas" / "rosettalean.schema.json").read_text(encoding="utf-8"))
+    labels = schema["properties"]["rsi"]["properties"]["applies_to_labels"]["default"]
+    assert labels == ["task:conjecture-rsi", "task:refactor-compress"]
+    example = (ROOT / "spec" / "rosettalean.example.toml").read_text(encoding="utf-8")
+    assert "task:conjecture-rsi" in example
+
+
+# --------------------------------------------------------------------------- #
+# P1-C: trajectory merge and five-column AUTHORS
+# --------------------------------------------------------------------------- #
+def _verified_doc(theorem_id: str, lean_file: str) -> str:
+    return (
+        "---\n"
+        'schema_version: "1.0"\n'
+        f"id: {theorem_id}\n"
+        'title: "Demo"\n'
+        "domain: demo\n"
+        f"lean_file: {lean_file}\n"
+        "status: verified\n"
+        'source_ref: "test"\n'
+        "dependencies: []\n"
+        "contributors: []\n"
+        'joint_attribution: "The Collaboration"\n'
+        'trajectory_hash: ""\n'
+        'dag_hash: ""\n'
+        "---\n\n# Demo\n"
+    )
+
+
+def test_trajectory_index_merges_without_erasing_history(tmp_path, monkeypatch) -> None:
+    sync = _action_script("attribution_sync")
+    root = tmp_path / "repo"
+    (root / "theorems" / "demo").mkdir(parents=True)
+    (root / "theorems" / "demo" / "a.lean").write_text("theorem a : True := trivial\n", encoding="utf-8")
+    (root / "theorems" / "demo" / "a.md").write_text(
+        _verified_doc("demo.a", "theorems/demo/a.lean"), encoding="utf-8"
+    )
+    (root / "theorems" / "demo" / "b.lean").write_text("theorem b : True := trivial\n", encoding="utf-8")
+    (root / "theorems" / "demo" / "b.md").write_text(
+        _verified_doc("demo.b", "theorems/demo/b.lean"), encoding="utf-8"
+    )
+    (root / "trajectories").mkdir()
+    index = root / "trajectories" / "index.toml"
+    index.write_text(
+        "# RosettaLean trajectory index\n\n"
+        "# rosettalean:index:start\n"
+        "[[trajectory]]\n"
+        'theorem_file = "theorems/demo/a.lean"\n'
+        'path = "trajectories/demo/a.jsonl"\n'
+        'sha256 = "sha256:historical"\n'
+        'dag_hash = "historical-dag"\n'
+        'status = "verified"\n'
+        "# rosettalean:index:end\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(sync, "ROOT", root)
+    manifest = type("Manifest", (), {"theorems_root": "theorems", "trajectory_root": "trajectories"})()
+    processed = [{"lean_file": "theorems/demo/b.lean", "dag": {"target": {"name": "b"}}}]
+    sync._write_trajectory_index(processed, manifest, "2026-01-01T00:00:00Z")
+    text = index.read_text(encoding="utf-8")
+    assert text.count("[[trajectory]]") == 2
+    assert 'theorem_file = "theorems/demo/a.lean"' in text
+    assert 'theorem_file = "theorems/demo/b.lean"' in text
+    assert 'sha256 = "sha256:historical"' in text
+
+
+def test_authors_block_keeps_five_columns() -> None:
+    sync = _action_script("attribution_sync")
+    block = sync._render_authors_block(
+        [{"name": "Ada Lovelace", "handle": "ada", "score": 52.63, "pairs": 2}],
+        "The Collaboration",
+    )
+    header = block.splitlines()[0]
+    assert "Rank" in header and "Contributor" in header and "Role / Identity" in header
+    assert "Cumulative Score" in header and "Verified Theorems" in header
+    row = block.splitlines()[2]
+    assert row.count("|") == 6
+    assert "ada" in row and "52.63" in row and "2" in row
+
+
+# --------------------------------------------------------------------------- #
+# P2: host elan pin and issue form mapping
+# --------------------------------------------------------------------------- #
+def test_action_host_elan_install_is_hash_pinned() -> None:
+    action = (ROOT / "action" / "action.yml").read_text(encoding="utf-8")
+    assert "raw.githubusercontent.com/leanprover/elan/master" not in action
+    assert "ELAN_INIT_SHA256=a620ff1641616222c8d37c54845492004bb84d6877cdbc944dd65c1aa685bf53" in action
+    assert "sha256sum -c -" in action
+    assert "shasum -a 256" in action
+
+
+def test_issue_form_human_source_mapping() -> None:
+    import rosettalean_worker.runner as runner
+
+    metadata = runner.parse_issue_metadata(
+        "### Theorem id\n\npolymath.demo\n\n"
+        "### Paired Lean file\n\ntheorems/demo.lean\n\n"
+        "### Statement\n\nFor every n there is a prime greater than n.\n\n"
+        "### Human source\n\nEuclid, Elements IX.20\n"
+    )
+    assert metadata["source_ref"] == "Euclid, Elements IX.20"
+
+
+def test_action_wires_verify_attribution_and_permissions() -> None:
+    action = (ROOT / "action" / "action.yml").read_text(encoding="utf-8")
+    assert "VERIFY_ATTRIBUTION: ${{ inputs.verify-attribution }}" in action
+    assert "chmod -R a+rX .lake" in action

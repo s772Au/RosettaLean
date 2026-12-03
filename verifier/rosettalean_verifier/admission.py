@@ -482,12 +482,14 @@ class AdmissionPipeline:
         if not callable(extract) or not getattr(compiler, "network_enforced", False):
             # Host Lean must never elaborate untrusted PR-head code.
             return None
+        meta_lib = None
         try:
             from rosettalean_meta.driver import ensure_lean_meta
 
             meta_lib = ensure_lean_meta()
-        except Exception:  # noqa: BLE001 - no trusted toolchain on this machine
-            return None
+        except Exception:  # noqa: BLE001 - pure Docker hosts have no lake; the image
+            # ships RosettaLeanMeta at /opt/rosettalean_meta, so keep the provider.
+            meta_lib = None
 
         def provider(relative: str, source: str, name: str) -> dict | None:
             return extract(

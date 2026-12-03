@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -87,9 +88,13 @@ def _node_module(node: dict, index: dict) -> str | None:
     return None
 
 
-def _event_labels() -> list[str]:
-    """PR/issue labels from the workflow event, used to scope the RSI gates."""
-    raw = os.environ.get("PR_LABELS") or os.environ.get("ISSUE_LABELS") or ""
+LINKED_ISSUE_RE = re.compile(
+    r"(?i)(?:closes|closed|fixes|fixed|resolves|resolved)\s*#(\d+)"
+)
+
+
+def _parse_labels_env(name: str) -> list[str]:
+    raw = os.environ.get(name) or ""
     if not raw.strip():
         return []
     try:
@@ -99,6 +104,61 @@ def _event_labels() -> list[str]:
     if isinstance(parsed, list):
         return [str(label) for label in parsed if str(label).strip()]
     return [part.strip() for part in raw.replace("\n", ",").split(",") if part.strip()]
+
+
+def _linked_issue_numbers(body: str) -> list[int]:
+    numbers: list[int] = []
+    for match in LINKED_ISSUE_RE.finditer(body or ""):
+        number = int(match.group(1))
+        if number > 0 and number not in numbers:
+            numbers.append(number)
+    return numbers
+
+
+def _fetch_issue_labels(numbers: list[int]) -> list[str]:
+    """Read-only linked-issue label lookup (external contributors cannot label PRs)."""
+    if not numbers:
+        return []
+    token = os.environ.get("TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
+    repository = os.environ.get("REPOSITORY") or os.environ.get("GITHUB_REPOSITORY") or ""
+    if not token.strip() or "/" not in repository:
+        return []
+    owner, name = repository.split("/", 1)
+    api = os.environ.get("GITHUB_API_URL") or os.environ.get("GITHUB_API") or "https://api.github.com"
+    try:
+        from rosettalean_worker.config import GitHubConfig
+        from rosettalean_worker.github import GitHubClient, GitHubError
+    except Exception:  # noqa: BLE001 - worker package absent in a minimal install
+        return []
+    labels: list[str] = []
+    try:
+        client = GitHubClient(GitHubConfig(token=token, api=api), retries=1)
+        for number in numbers:
+            try:
+                issue = client.get_issue(owner, name, number)
+            except GitHubError as exc:
+                print(f"warning: cannot read labels of linked issue #{number}: {exc}", file=sys.stderr)
+                continue
+            labels.extend(str(label) for label in issue.labels if str(label).strip())
+    except Exception as exc:  # noqa: BLE001 - label lookup is advisory, never fatal
+        print(f"warning: linked-issue label lookup failed: {exc}", file=sys.stderr)
+        return []
+    return labels
+
+
+def _event_labels() -> list[str]:
+    """PR/issue labels plus linked-issue labels, used to scope the RSI gates."""
+    labels = _parse_labels_env("PR_LABELS") + _parse_labels_env("ISSUE_LABELS")
+    body = os.environ.get("PR_BODY") or os.environ.get("ISSUE_BODY") or ""
+    linked = _linked_issue_numbers(body)
+    if linked:
+        labels.extend(_fetch_issue_labels(linked))
+    deduped: list[str] = []
+    for label in labels:
+        text = str(label).strip()
+        if text and text.casefold() not in {item.casefold() for item in deduped}:
+            deduped.append(text)
+    return deduped
 
 
 def _compute_rsi_anchors(dag: dict, manifest, target_files: list[str], index: dict) -> list[str]:

@@ -643,7 +643,7 @@ def test_attribution_verify_rsi_cross_branch_failure(tmp_path):
         BASE_SHA=base,
         PR_AUTHOR="alice",
         EXTRACTOR_BACKEND="source",
-        PR_LABELS='["type:conjecture-rsi"]',
+        PR_LABELS='["task:conjecture-rsi"]',
     )
     proc = _run("attribution.py", env, cwd=root)
     assert proc.returncode == 1, proc.stdout + proc.stderr
@@ -676,7 +676,7 @@ def test_attribution_verify_rsi_compression_gate_passes(tmp_path):
         BASE_SHA=base,
         PR_AUTHOR="bob",
         EXTRACTOR_BACKEND="source",
-        PR_LABELS='["type:refactor-compress"]',
+        PR_LABELS='["task:refactor-compress"]',
     )
     proc = _run("attribution.py", env, cwd=root)
     assert proc.returncode == 0, proc.stdout + proc.stderr
@@ -750,10 +750,15 @@ def test_attribution_sync_updates_pair_authors_and_sbom(tmp_path):
     assert "**" + JOINT + "**" in authors_text
     non_empty = [line for line in authors_text.splitlines() if line.strip()]
     assert non_empty[-1] == "<!-- rosettalean:authors:end -->"
+    header = [line for line in non_empty if "Rank" in line and "Contributor" in line][0]
+    assert "Role / Identity" in header
+    assert "Cumulative Score" in header
+    assert "Verified Theorems" in header
     rows = [line for line in non_empty if line.startswith("| ") and "Contributor" not in line and "---" not in line]
     assert rows
-    row_scores = [float(line.rsplit("|", 2)[-2].strip()) for line in rows]
+    row_scores = [float(line.split("|")[4].strip()) for line in rows]
     assert row_scores == sorted(row_scores, reverse=True)
+    assert all(int(line.split("|")[5].strip()) >= 1 for line in rows)
     assert any("Ada Lovelace" in line for line in rows)
     assert any("Bob Stone" in line for line in rows)
 
@@ -1196,3 +1201,46 @@ def test_ordinary_proof_pr_without_rsi_label_is_not_blocked(tmp_path):
     assert report["rsi"]["status"] == "passed"
     assert report["rsi"]["details"]["scope"]["in_scope"] is False
     assert report["rsi"]["details"]["gates"]["cross_branch_bridge"]["status"] == "informational"
+
+def test_attribution_reads_linked_issue_rsi_label(tmp_path):
+    root = write_repo(
+        tmp_path / "repo",
+        {
+            LEAN_PATH: LEAN_MODULE_PROVED,
+            DOC_PATH: "placeholder\n",
+            "lakefile.toml": 'name = "openpolymath"\n',
+        },
+        manifest=manifest_text(cross_branch=True),
+    )
+    init_git_repo(root)
+    base = commit_all(root, "base")
+    report_dir = tmp_path / "reports"
+    report_dir.mkdir()
+    (report_dir / "changed-files.txt").write_text(LEAN_PATH + "\n", encoding="utf-8")
+    (report_dir / "change.diff").write_text(
+        unified_diff(LEAN_PATH, LEAN_MODULE_PROVED, LEAN_MODULE_PROVED + "\n-- edited\n"),
+        encoding="utf-8",
+    )
+    with MockGitHub() as gh:
+        # The linked issue carries the RSI label even though the PR itself does not.
+        gh.add_issue(7, labels=["status:open", "task:conjecture-rsi"])
+        env = _env(
+            root,
+            report_dir,
+            IS_PR="true",
+            BASE_SHA=base,
+            PR_AUTHOR="alice",
+            PR_BODY="This work Closes #7",
+            PR_LABELS="[]",
+            REPOSITORY="OpenPolymath/openpolymath",
+            TOKEN="test-token",
+            GITHUB_API_URL=gh.api_url,
+            EXTRACTOR_BACKEND="source",
+        )
+        proc = _run("attribution.py", env, cwd=root)
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    report = _read_json(report_dir / "attribution.json")
+    assert report["ok"] is False
+    assert report["rsi"]["details"]["scope"]["in_scope"] is True
+    rules = {violation["rule"] for violation in report["rsi"]["violations"]}
+    assert "cross_branch_bridge" in rules

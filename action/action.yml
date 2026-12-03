@@ -229,7 +229,18 @@ runs:
           echo "no lean-toolchain file; skipping toolchain setup"
           exit 0
         fi
-        curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o /tmp/elan-init.sh
+        ELAN_VERSION=v4.5.0
+        ELAN_INIT_SHA256=a620ff1641616222c8d37c54845492004bb84d6877cdbc944dd65c1aa685bf53
+        curl -sSfL "https://raw.githubusercontent.com/leanprover/elan/${ELAN_VERSION}/elan-init.sh" -o /tmp/elan-init.sh
+        if command -v sha256sum >/dev/null 2>&1; then
+          echo "${ELAN_INIT_SHA256}  /tmp/elan-init.sh" | sha256sum -c -
+        else
+          ACTUAL="$(shasum -a 256 /tmp/elan-init.sh | awk '{print $1}')"
+          if [ "$ACTUAL" != "${ELAN_INIT_SHA256}" ]; then
+            echo "::error::elan-install.sh SHA256 mismatch (expected ${ELAN_INIT_SHA256})"
+            exit 1
+          fi
+        fi
         sh /tmp/elan-init.sh -y --default-toolchain "$(cat lean-toolchain)"
         echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
 
@@ -254,6 +265,17 @@ runs:
           lake exe cache get || echo "::warning::lake exe cache get failed; the sandbox will compile without cache"
         fi
 
+    - name: Normalise Lake cache permissions for the sandbox user
+      if: steps.validate.outputs.mode == 'verify' && inputs.mathlib-cache == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        # lake exe cache get writes 0600 files; the sandbox runs as UID 1000 and
+        # therefore needs every cached .olean to be world-readable.
+        if [ -d .lake ]; then
+          chmod -R a+rX .lake
+        fi
+
     - name: Build verifier sandbox image
       if: steps.validate.outputs.mode == 'verify' && steps.validate.outputs.sandbox == 'docker' && inputs.build-image == 'true'
       shell: bash
@@ -268,11 +290,14 @@ runs:
           echo "sandbox image $IMAGE already present"
           exit 0
         fi
+        # Root build context: the Dockerfile also copies lean_meta/ to bake
+        # RosettaLeanMeta into the image for pure-Docker deployments.
         docker build \
+          -f "$ACTION_PATH/../verifier/Dockerfile" \
           --build-arg "LEAN_TOOLCHAIN=$TOOLCHAIN" \
           --label "rosettalean.lean-toolchain=$TOOLCHAIN_HASH" \
           -t "$IMAGE" \
-          "$ACTION_PATH/../verifier"
+          "$ACTION_PATH/.."
 
     - name: Network-denied kernel check
       id: kernel
@@ -302,6 +327,12 @@ runs:
         IMAGE: ${{ steps.sandbox_image.outputs.image }}
         PR_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
         ISSUE_LABELS: ${{ toJSON(github.event.issue.labels.*.name) }}
+        PR_BODY: ${{ github.event.pull_request.body }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        REPOSITORY: ${{ github.repository }}
+        TOKEN: ${{ inputs.token }}
+        GITHUB_API_URL: ${{ github.api_url }}
+        VERIFY_ATTRIBUTION: ${{ inputs.verify-attribution }}
         EXTRACTOR_BACKEND: ${{ inputs.extractor-backend }}
         ACTION_PATH: ${{ github.action_path }}
       run: |

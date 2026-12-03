@@ -87,3 +87,24 @@ these documents (`type`, `const`, `enum`, `required`, `properties`,
 `additionalProperties`, `items`, `minItems`, `minLength`, `maxLength`, `minimum`,
 `maximum`, `pattern`, `oneOf`, `format` for `date-time`/`uri`). This subset is closed:
 schemas that use keywords outside it are rejected, so the protocol cannot silently drift.
+
+## Round-3 runtime clarifications (normative)
+
+* The verifier image builds from the repository root and ships a prebuilt
+  RosettaLeanMeta library at /opt/rosettalean_meta; a host without lake can still
+  run kernel type audits and Proof-DAG extraction. The /deps/lean_meta mount is an
+  optional override, not a hard requirement.
+* Source-tree symlinks and .lake or .lake/packages symlinks remain fatal. Symlinks
+  inside the official .lake/packages and .lake/build cache subtrees are skipped;
+  Mathlib/batteries ship such entries (batteries/docs/README.md).
+* Container git receives safe.directory through GIT_CONFIG_COUNT,
+  GIT_CONFIG_KEY_0 and GIT_CONFIG_VALUE_0; host-owned read-only Mathlib mounts are
+  therefore not reported as dubious ownership.
+* Host caches restored by lake exe cache get are normalised with
+  chmod -R a+rX .lake so UID 1000 can read every precompiled .olean.
+* The sorry warning matcher accepts single quote, double quote and the Lean 4.36
+  backtick form of the declaration-uses-sorry warning.
+* SandboxConfig default memory limit is 8g.
+* RSI labels default to task:conjecture-rsi and task:refactor-compress. Attribution
+  joins linked-issue labels parsed from PR body Closes/Fixes/Resolves references, so
+  external contributors cannot escape RSI gates by being unable to label the PR.

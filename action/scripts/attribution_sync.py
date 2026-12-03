@@ -335,19 +335,26 @@ TRAJECTORY_INDEX_END = "# rosettalean:index:end"
 
 
 def _render_authors_block(rows: list[dict[str, Any]], joint: str) -> str:
-    """The generated table, preserving the file's policy prose outside the anchors."""
+    """The generated five-column table used by OpenPolyMath/AUTHORS.md.
+
+    The 5-column shape (Rank | Contributor | Role / Identity | Cumulative Score |
+    Verified Theorems) is part of the downstream repository contract; rewriting it
+    to three columns would silently drop historical columns.
+    """
     lines = [
-        "| Rank | Contributor | Score |",
-        "| ---: | --- | ---: |",
+        "| Rank | Contributor | Role / Identity | Cumulative Score | Verified Theorems |",
+        "| ---: | --- | --- | ---: | ---: |",
     ]
     if rows:
         for index, row in enumerate(rows, start=1):
             name = f"**{row['name']}**"
-            if row.get("handle"):
-                name += f" (@{row['handle']})"
-            lines.append(f"| {index} | {name} | {row['score']:.2f} |")
+            identity = f"@{row['handle']}" if row.get("handle") else "Contributor"
+            theorems = int(row.get("pairs") or 0)
+            lines.append(
+                f"| {index} | {name} | {identity} | {row['score']:.2f} | {theorems} |"
+            )
     else:
-        lines.append("| 1 | _No attributed contributor yet_ | 0.00 |")
+        lines.append("| 1 | _No attributed contributor yet_ | - | 0.00 | 0 |")
     lines += [
         "",
         "_Infrastructure (Mathlib/external) material is exported in the SBOM and never attributed._",
@@ -393,30 +400,103 @@ def _trajectory_sha256(manifest: Any, lean_path: str) -> tuple[str, str]:
     return trajectory.relative_to(ROOT).as_posix(), "sha256:" + digest
 
 
+def _parse_index_records(text: str) -> list[dict[str, str]]:
+    """Parse the simple [[trajectory]] blocks of an existing index.toml."""
+    records: list[dict[str, str]] = []
+    current: dict[str, str] | None = None
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped == "[[trajectory]]":
+            if current:
+                records.append(current)
+            current = {}
+            continue
+        if current is None or not stripped or stripped.startswith("#") or "=" not in stripped:
+            continue
+        key, _, value = stripped.partition("=")
+        value = value.strip()
+        if value.startswith('"') and value.endswith('"'):
+            value = value[1:-1]
+        current[key.strip()] = value
+    if current:
+        records.append(current)
+    return [record for record in records if record.get("theorem_file") or record.get("id")]
+
+
+def _verified_lean_files(manifest: Any) -> list[str]:
+    """Every paired document currently marked status == verified."""
+    verified: list[str] = []
+    try:
+        pairs = list(discover_pairs(ROOT, manifest.theorems_root))
+    except Exception:  # noqa: BLE001 - a malformed pair must not crash the sync
+        return []
+    for pair in pairs:
+        doc_file = ROOT / pair.doc_path
+        if not doc_file.is_file():
+            continue
+        try:
+            parsed = parse_frontmatter_text(doc_file.read_text(encoding="utf-8"))
+        except OSError:
+            continue
+        if parsed.ok and str(parsed.mapping.get("status") or "") == "verified":
+            verified.append(pair.lean_path)
+    return sorted(set(verified))
+
+
 def _write_trajectory_index(processed: list[dict[str, Any]], manifest: Any, now: str) -> Path | None:
     trajectory_root = ROOT / manifest.trajectory_root
     if not trajectory_root.is_dir():
         return None
+    index_path = trajectory_root / "index.toml"
+    existing_records: list[dict[str, str]] = []
+    if index_path.is_file():
+        existing_records = _parse_index_records(index_path.read_text(encoding="utf-8"))
+    existing_by_file = {
+        str(record.get("theorem_file") or record.get("id")): record
+        for record in existing_records
+        if record.get("theorem_file") or record.get("id")
+    }
+    processed_by_file = {str(item["lean_file"]): item for item in processed}
+    verified = set(_verified_lean_files(manifest))
+    theorem_files = sorted(set(existing_by_file) | set(processed_by_file) | verified)
+    records: list[dict[str, str]] = []
+    for theorem_file in theorem_files:
+        existing = dict(existing_by_file.get(theorem_file) or {})
+        item = processed_by_file.get(theorem_file)
+        path, digest = _trajectory_sha256(manifest, theorem_file)
+        if not digest:
+            digest = str(existing.get("sha256") or "")
+        record = {
+            "theorem_file": theorem_file,
+            "path": path,
+            "sha256": digest,
+            "dag_hash": (
+                canonical_dag_hash(item["dag"])
+                if item and item.get("dag")
+                else str(existing.get("dag_hash") or "")
+            ),
+            "status": "verified" if theorem_file in verified else str(existing.get("status") or "verified"),
+        }
+        if existing.get("id"):
+            record["id"] = existing["id"]
+        records.append(record)
     lines = [
         TRAJECTORY_INDEX_START,
         "# Generated by the RosettaLean attribution-sync workflow; keep the anchors.",
         f'generated_at = "{now}"',
         "",
     ]
-    for item in sorted(processed, key=lambda entry: str(entry["lean_file"])):
-        path, digest = _trajectory_sha256(manifest, str(item["lean_file"]))
-        dag_hash = canonical_dag_hash(item["dag"]) if item.get("dag") else ""
+    for record in records:
         lines += [
             "[[trajectory]]",
-            f'theorem_file = "{item["lean_file"]}"',
-            f'path = "{path}"',
-            f'sha256 = "{digest}"',
-            f'dag_hash = "{dag_hash}"',
-            'status = "verified"',
+            f'theorem_file = "{record["theorem_file"]}"',
+            f'path = "{record["path"]}"',
+            f'sha256 = "{record["sha256"]}"',
+            f'dag_hash = "{record["dag_hash"]}"',
+            f'status = "{record["status"]}"',
             "",
         ]
     block = "\n".join(lines).rstrip() + "\n" + TRAJECTORY_INDEX_END + "\n"
-    index_path = trajectory_root / "index.toml"
     if index_path.is_file():
         text = index_path.read_text(encoding="utf-8")
         if TRAJECTORY_INDEX_START in text and TRAJECTORY_INDEX_END in text:

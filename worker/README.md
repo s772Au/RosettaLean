@@ -94,3 +94,10 @@ Environment overrides exist for CI/containers: `ROSETTALEAN_GITHUB_TOKEN`,
   newest lease are computed over the complete timeline.
 * The worker passes require_kernel_types whenever the verifier compiler is the network-denied
   DockerSandbox, so semantic kernel types are part of the local admission gate.
+
+## Round-3 runtime close-out
+
+* The issue-form parser maps Human source to source_ref.
+* The worker extraction path can rely on the verifier image's baked
+  /opt/rosettalean_meta library when the worker host has no lake; the mounted
+  /deps/lean_meta path is an optional override.

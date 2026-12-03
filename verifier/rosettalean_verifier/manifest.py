@@ -101,7 +101,7 @@ def _apply_defaults(raw: dict[str, Any]) -> dict[str, Any]:
     claims.setdefault("max_active_claims_per_user", 3)
     claims.setdefault("trusted_claim_bots", ["github-actions[bot]"])
     rsi = raw.setdefault("rsi", {})
-    rsi.setdefault("applies_to_labels", ["type:conjecture-rsi", "type:refactor-compress"])
+    rsi.setdefault("applies_to_labels", ["task:conjecture-rsi", "task:refactor-compress"])
     rsi.setdefault("compression_metric", "ast_statement_ratio")
     rsi.setdefault("min_compression_gain", 0.15)
     rsi.setdefault("require_cross_branch_bridge", True)
@@ -123,7 +123,7 @@ def _apply_defaults(raw: dict[str, Any]) -> dict[str, Any]:
     attribution.setdefault("include_joint_attribution", True)
     verifier = raw.setdefault("verifier", {})
     verifier.setdefault("compile_timeout_seconds", 900)
-    verifier.setdefault("memory_limit", "4g")
+    verifier.setdefault("memory_limit", "8g")
     verifier.setdefault("cpu_limit", 2.0)
     verifier.setdefault("pids_limit", 256)
     verifier.setdefault("docker_image", "rosettalean/verifier:0.1.0")
@@ -254,7 +254,7 @@ class Manifest:
 
     @property
     def rsi_applies_to_labels(self) -> list[str]:
-        labels = self.rsi_settings.get("applies_to_labels", ["type:conjecture-rsi", "type:refactor-compress"])
+        labels = self.rsi_settings.get("applies_to_labels", ["task:conjecture-rsi", "task:refactor-compress"])
         return [str(label).strip() for label in labels if str(label).strip()]
 
     @property

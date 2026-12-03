@@ -99,6 +99,7 @@ ISSUE_FORM_HEADINGS = {
     "proposed theorem statement": "statement",
     "proposed statement": "statement",
     "source reference": "source_ref",
+    "human source": "source_ref",
     "source_ref": "source_ref",
     "source": "source_ref",
     "dependencies": "dependencies",

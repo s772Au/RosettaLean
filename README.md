@@ -55,7 +55,7 @@ contribution scoring interact.
 
 ```bash
 python -m pip install -e ".[dev]"
-pytest                                  # 390 tests, no network, no Lean needed
+pytest                                  # 407 tests (406 on Windows without Lean)
 ```
 
 Local checks on a downstream repository:
@@ -233,9 +233,9 @@ the trajectory hash that links the proof to its generation evidence.
 ## Development
 
 ```bash
-pytest -q                 # 390 tests; no network, no Docker, no Lean required
+pytest -q                 # 407 tests (406 on Windows without Lean); no network, no Docker
 cd lean_meta && lake build  # Lean 4.36.0 extractor build (verified under WSL2)
-docker build -t rosettalean/verifier:0.1.0 verifier/
+docker build -f verifier/Dockerfile -t rosettalean/verifier:0.1.0 .
 ```
 
 The test-suite covers, among other things: the full malicious-payload matrix (sorry,
@@ -248,3 +248,17 @@ and a real git remote.
 ## License
 
 Apache License 2.0. See `LICENSE` and `NOTICE`.
+
+## Round-3 runtime close-out
+
+The verifier image now builds from the repository root with a single Dockerfile
+(docker build -f verifier/Dockerfile -t rosettalean/verifier:0.1.0 .). It bakes
+RosettaLeanMeta under /opt/rosettalean_meta, so a pure-Docker host without lake can
+run kernel-type audits and DAG extraction unchanged.
+
+Runtime fixes: official Mathlib .lake/packages symlinks are allowed while source-tree
+symlinks and .lake or .lake/packages symlinks stay fatal; container git gets
+safe.directory via GIT_CONFIG_*; the Action chmods the restored .lake cache to a+rX
+because lake exe cache get writes 0600 oleans; the Lean 4.36 backtick sorry warning is
+matched by the exact same pattern in entrypoint and sandbox; and the default sandbox
+memory limit is 8g for full import Mathlib.

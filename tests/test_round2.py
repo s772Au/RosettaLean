@@ -230,7 +230,7 @@ def test_ordinary_prove_pr_is_out_of_rsi_scope() -> None:
     dag = _minimal_dag(domains=["number_theory"])
     scoped = evaluate_rsi(
         dag,
-        applies_to_labels=["type:conjecture-rsi", "type:refactor-compress"],
+        applies_to_labels=["task:conjecture-rsi", "task:refactor-compress"],
         labels=[],
     )
     assert scoped.ok is True
@@ -238,8 +238,8 @@ def test_ordinary_prove_pr_is_out_of_rsi_scope() -> None:
     assert scoped.details["gates"]["cross_branch_bridge"]["status"] == "informational"
     labelled = evaluate_rsi(
         dag,
-        applies_to_labels=["type:conjecture-rsi"],
-        labels=["type:conjecture-rsi"],
+        applies_to_labels=["task:conjecture-rsi"],
+        labels=["task:conjecture-rsi"],
     )
     assert labelled.ok is False
     assert any(v.rule == "cross_branch_bridge" for v in labelled.violations)
@@ -249,7 +249,7 @@ def test_cauchy_schwarz_without_rsi_label_passes_the_gates() -> None:
     dag = _minimal_dag(domains=["number_theory"])
     report = evaluate_rsi(
         dag,
-        applies_to_labels=["type:conjecture-rsi", "type:refactor-compress"],
+        applies_to_labels=["task:conjecture-rsi", "task:refactor-compress"],
         labels=["Prove-Sorry"],
     )
     assert report.ok is True

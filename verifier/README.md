@@ -22,13 +22,17 @@ rosettalean-verify verify theorems/number_theory/foo.lean --backend local
 Build the image once (the build arg pins the kernel used for compilation):
 
 ```bash
-docker build --build-arg LEAN_TOOLCHAIN=leanprover/lean4:v4.36.0 \
-    -t rosettalean/verifier:0.1.0 verifier/
+docker build -f verifier/Dockerfile \
+    --build-arg LEAN_TOOLCHAIN=leanprover/lean4:v4.36.0 \
+    -t rosettalean/verifier:0.1.0 .
 ```
 
-The image is built from `ubuntu:24.04` + elan; Mathlib is restored from cache into
-the checkout by the Action and mounted read-only at `/deps/packages` inside the
-container, so `--network=none` compilation never rebuilds it.
+The image is built from `ubuntu:24.04` + the pinned Lean toolchain, with
+RosettaLeanMeta prebuilt at `/opt/rosettalean_meta/.lake/build/lib/lean` so a host
+without `lake` can still run kernel-type audits and DAG extraction. Mathlib is
+restored from cache into the checkout by the Action and mounted read-only at
+`/deps/packages` inside the container, so `--network=none` compilation never
+rebuilds it.
 
 ## Acceptance is not `returncode == 0`
 
@@ -82,3 +86,19 @@ binary `.lean` blobs and path traversal; mode-only/empty-file diffs keep their
 * admission and rosettalean-verify pr compare elaborated kernel Expr types inside the
   network-disabled DockerSandbox and require the audit by default (kernel_type_audit
   records "passed" on success; --no-require-kernel-types is development-only).
+
+## Round-3 runtime close-out
+
+* Symlink policy: source-tree symlinks remain fatal; /src/.lake and /src/.lake/packages
+  being symlinks remain fatal; only symlinks inside the official .lake/packages and
+  .lake/build cache subtrees are skipped (batteries/docs/README.md is the real case).
+* The entrypoint and DockerSandbox inject GIT_CONFIG_COUNT=1,
+  GIT_CONFIG_KEY_0=safe.directory and GIT_CONFIG_VALUE_0=* so lake/git works on a
+  host-owned read-only Mathlib mount.
+* If .olean Permission denied is detected, both entrypoint and sandbox emit the
+  concrete remediation chmod -R a+rX .lake.
+* SORRY_WARNING_RE accepts declaration uses 'sorry', "sorry" and the Lean 4.36
+  backtick form.
+* SandboxConfig default memory_limit is 8g; /opt/rosettalean_meta ships prebuilt
+  RosettaLeanMeta, and /deps/lean_meta is only mounted when the host supplies a
+  prebuilt library.

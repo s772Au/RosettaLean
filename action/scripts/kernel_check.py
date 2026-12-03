@@ -61,12 +61,13 @@ def _sandbox_type_provider(compiler):
     extract = getattr(compiler, "kernel_type_signature", None)
     if not callable(extract) or not getattr(compiler, "network_enforced", False):
         return None
+    meta_lib = None
     try:
         from rosettalean_meta.driver import ensure_lean_meta
 
         meta_lib = ensure_lean_meta()
-    except Exception:  # noqa: BLE001 - trusted toolchain package unavailable
-        return None
+    except Exception:  # noqa: BLE001 - no host lake: use the image-baked library
+        meta_lib = None
 
     def provider(relative: str, source: str, name: str):
         return extract(ROOT, relative, source, name, meta_lib_dir=meta_lib)

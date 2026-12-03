@@ -116,7 +116,7 @@
         "applies_to_labels": {
           "type": "array",
           "items": { "type": "string", "minLength": 1 },
-          "default": ["type:conjecture-rsi", "type:refactor-compress"],
+          "default": ["task:conjecture-rsi", "task:refactor-compress"],
           "description": "RSI gates only bind pull requests (or their linked issues) carrying one of these labels; ordinary prove/formalize/seed PRs only get informational metrics."
         },
         "compression_metric": {
@@ -178,7 +178,7 @@
       "additionalProperties": false,
       "properties": {
         "compile_timeout_seconds": { "type": "integer", "minimum": 10, "maximum": 21600, "default": 900 },
-        "memory_limit": { "type": "string", "pattern": "^(\\d+)(m|g)$", "default": "4g" },
+        "memory_limit": { "type": "string", "pattern": "^(\\d+)(m|g)$", "default": "8g" },
         "cpu_limit": { "type": "number", "minimum": 0.1, "maximum": 64, "default": 2.0 },
         "pids_limit": { "type": "integer", "minimum": 16, "default": 256 },
         "docker_image": { "type": "string", "default": "rosettalean/verifier:0.1.0" }

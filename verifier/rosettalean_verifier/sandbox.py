@@ -38,7 +38,7 @@ from typing import Any, Mapping, Protocol, Sequence
 REPORT_BEGIN = "ROSETTALEAN_REPORT_BEGIN"
 REPORT_END = "ROSETTALEAN_REPORT_END"
 DIAGNOSTIC_RE = re.compile(r"^([^:\n]+):(\d+):(\d+): (error|warning|info): (.*)$")
-SORRY_WARNING_RE = re.compile(r"declaration uses 'sorry'|declaration uses \"sorry\"")
+SORRY_WARNING_RE = re.compile("declaration uses ['\"\x60]sorry['\"\x60]")
 AXIOM_DEPENDS_RE = re.compile(r"'(?P<name>[^']+)' depends on axioms: \[(?P<axioms>[^\]]*)\]")
 AXIOM_NONE_RE = re.compile(r"'(?P<name>[^']+)' does not depend on any axioms")
 ALLOWED_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
@@ -244,7 +244,7 @@ class Compiler(Protocol):
 @dataclass
 class SandboxConfig:
     image: str = "rosettalean/verifier:0.1.0"
-    memory_limit: str = "4g"
+    memory_limit: str = "8g"
     cpu_limit: float = 2.0
     pids_limit: int = 256
     timeout_seconds: int = 900
@@ -574,6 +574,12 @@ class DockerSandbox:
             "LEAN_ABORT_ON_PANIC=1",
             "-e",
             "LEAN_NUM_THREADS=1",
+            "-e",
+            "GIT_CONFIG_COUNT=1",
+            "-e",
+            "GIT_CONFIG_KEY_0=safe.directory",
+            "-e",
+            "GIT_CONFIG_VALUE_0=*",
             f"--tmpfs=/tmp:rw,noexec,nosuid,size={cfg.tmp_size},mode=1777",
             f"--tmpfs=/work:rw,exec,nosuid,size={cfg.work_size},mode=1777",
         ]
@@ -584,14 +590,14 @@ class DockerSandbox:
         repo_root: str | Path,
         probes: Sequence[str],
         *,
-        meta_lib_dir: str | Path,
+        meta_lib_dir: str | Path | None = None,
         out_dir: str | Path,
         name: str | None = None,
     ) -> list[str]:
         """Return the docker argv for in-container extraction probes."""
         cfg = self.config
         repo = str(Path(repo_root).resolve())
-        meta_lib = str(Path(meta_lib_dir).resolve())
+        meta_lib = str(Path(meta_lib_dir).resolve()) if meta_lib_dir is not None else ""
         out = str(Path(out_dir).resolve())
         argv = [self.config.docker_bin, "run", "--rm"]
         if name:
@@ -604,11 +610,12 @@ class DockerSandbox:
             f"ROSETTALEAN_PROBES={json.dumps(list(probes), separators=(',', ':'))}",
             "-v",
             f"{repo}:/src:ro",
-            "-v",
-            f"{meta_lib}:/deps/lean_meta:ro",
-            "-v",
-            f"{out}:/out:rw",
         ]
+        if meta_lib:
+            # A host checkout of RosettaLeanMeta takes precedence; otherwise the
+            # entrypoint falls back to the library baked into the image.
+            argv += ["-v", f"{meta_lib}:/deps/lean_meta:ro"]
+        argv += ["-v", f"{out}:/out:rw"]
         packages = Path(repo) / ".lake" / "packages"
         if packages.is_dir():
             argv += ["-v", f"{packages}:/deps/packages:ro"]
@@ -623,7 +630,7 @@ class DockerSandbox:
         repo_root: str | Path,
         probes: Mapping[str, str],
         *,
-        meta_lib_dir: str | Path,
+        meta_lib_dir: str | Path | None = None,
         seed_outputs: Mapping[str, str] | None = None,
         timeout: float | None = None,
     ) -> "SandboxExtraction":
@@ -691,6 +698,11 @@ class DockerSandbox:
                 error = "sandbox produced no structured report"
             elif not report.get("ok"):
                 error = str(report.get("error") or "probe execution failed")
+            hint = str(report.get("permission_hint") or "") or _permission_hint(
+                _probe_outputs(SandboxExtraction(ok=False, report=report, outputs=outputs, stdout=stdout, stderr=stderr, duration_s=duration, error=error))
+            )
+            if hint:
+                error = ((error + "\n" if error else "") + hint).strip()
             return SandboxExtraction(
                 ok=bool(ok),
                 report=report,
@@ -716,7 +728,7 @@ class DockerSandbox:
         source_text: str,
         lean_name: str,
         *,
-        meta_lib_dir: str | Path,
+        meta_lib_dir: str | Path | None = None,
         timeout: float | None = None,
     ) -> dict[str, Any] | None:
         """Kernel-level elaborated type of a declaration, computed inside Docker."""
@@ -753,7 +765,7 @@ class DockerSandbox:
         lean_name: str,
         local_names: Sequence[str],
         *,
-        meta_lib_dir: str | Path,
+        meta_lib_dir: str | Path | None = None,
         timeout: float | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any] | None]:
         """Extract #rosettalean_dag and #rosettalean_tree artifacts inside Docker."""
@@ -846,6 +858,12 @@ class DockerSandbox:
             # the 2GB work tmpfs cannot be exhausted by the build cache.
             base += ["-v", f"{build}:/deps/build:ro"]
         base += [
+            "-e",
+            "GIT_CONFIG_COUNT=1",
+            "-e",
+            "GIT_CONFIG_KEY_0=safe.directory",
+            "-e",
+            "GIT_CONFIG_VALUE_0=*",
             f"--tmpfs=/tmp:rw,noexec,nosuid,size={cfg.tmp_size},mode=1777",
             f"--tmpfs=/work:rw,exec,nosuid,size={cfg.work_size},mode=1777",
             "-v",
@@ -919,6 +937,9 @@ class DockerSandbox:
                 result.diagnostics.append(
                     Diagnostic(file="<sandbox>", line=0, column=0, severity="error", message=str(report["error"]))
                 )
+            hint = str(report.get("permission_hint") or "") or _permission_hint(inner_stderr + "\n" + inner_stdout)
+            if hint:
+                _attach_permission_hint(result, inner_stderr + "\n" + inner_stdout, hint)
             if report.get("symlink"):
                 result.failed_checks.append("symlink")
                 result.diagnostics.append(
@@ -950,12 +971,38 @@ class DockerSandbox:
             timed_out=timed_out,
             commands=[argv],
         )
+        hint = _permission_hint(stderr + "\n" + stdout)
+        if hint:
+            _attach_permission_hint(result, stderr + "\n" + stdout, hint)
         return _finalise_result(
             result,
             sorry_warnings=sorry_warnings,
             axiom_entries=[],
             axiom_problems=["sandbox produced no structured report; axiom audit unavailable"] if axiom_targets else [],
         )
+
+
+def _permission_hint(output: str) -> str:
+    """Actionable hint for the 0600 .olean failure of UID 1000."""
+    if ".olean" in output and ("Permission denied" in output or "permission denied" in output):
+        quote = chr(96)
+        return (
+            "Lean cache .olean files are not readable by the sandbox user: run "
+            + quote + "chmod -R a+rX .lake" + quote + " on the host checkout"
+        )
+    return ""
+
+
+def _attach_permission_hint(result: CompileResult, output: str, hint: str) -> None:
+    if not hint:
+        return
+    if hint not in result.stderr:
+        result.stderr = (result.stderr + "\n" + hint).strip()
+    if not any(item.message == hint for item in result.diagnostics):
+        result.diagnostics.append(
+            Diagnostic(file="<sandbox>", line=0, column=0, severity="error", message=hint)
+        )
+        result.failed_checks.append("olean_permission")
 
 
 def _probe_outputs(extraction: "SandboxExtraction") -> str:

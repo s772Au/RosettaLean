@@ -1,7 +1,7 @@
-# Build:  docker build -t rosettalean/verifier:0.1.0 verifier/
+# Build:  docker build -f verifier/Dockerfile -t rosettalean/verifier:0.1.0 .
 # Run:    docker run --rm --network=none -v "$PWD:/src:ro" rosettalean/verifier:0.1.0 theorems/x/y.lean
 #
-# The image contains elan + the pinned Lean toolchain. Mathlib is *not* baked in:
+# The image contains elan + the pinned Lean toolchain + prebuilt RosettaLeanMeta.
 # CI restores it from cache into the checkout, which is mounted read-only at /src
 # and copied into a writable tmpfs by the entrypoint.
 FROM ubuntu:24.04
@@ -44,9 +44,18 @@ RUN curl -sSfL "https://raw.githubusercontent.com/leanprover/elan/${ELAN_VERSION
   && "/opt/elan/toolchains/$TOOLCHAIN_DIR/bin/lean" --version \
   && chmod -R a+rX /opt/elan
 
+
+# P1-B: bake RosettaLeanMeta into the image so a pure-Docker host (no host lake)
+# can still run kernel-type audits and Proof-DAG extraction.
+COPY lean_meta/ /opt/rosettalean_meta
+RUN cd /opt/rosettalean_meta \
+  && TOOLCHAIN_BIN="$(ls -d /opt/elan/toolchains/*/bin | head -n1)" \
+  && PATH="$TOOLCHAIN_BIN:$PATH" lake build RosettaLeanMeta \
+  && chmod -R a+rX /opt/rosettalean_meta
+
 # ubuntu:24.04 already ships a UID 1000 account; only create one when missing.
 RUN if ! getent passwd 1000 >/dev/null 2>&1; then useradd --create-home --uid 1000 rosetta; fi
-COPY docker/entrypoint.py /usr/local/bin/rosettalean-entrypoint
+COPY verifier/docker/entrypoint.py /usr/local/bin/rosettalean-entrypoint
 RUN chmod 0555 /usr/local/bin/rosettalean-entrypoint
 
 USER 1000:1000

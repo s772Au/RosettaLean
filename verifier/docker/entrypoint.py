@@ -38,14 +38,22 @@ import time
 REPORT_BEGIN = "ROSETTALEAN_REPORT_BEGIN"
 REPORT_END = "ROSETTALEAN_REPORT_END"
 ALLOWED_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
-SORRY_WARNING_RE = re.compile(r"declaration uses 'sorry'")
+SORRY_WARNING_RE = re.compile("declaration uses ['\"\x60]sorry['\"\x60]")
 AXIOM_DEPENDS_RE = re.compile(r"'(?P<name>[^']+)' depends on axioms: \[(?P<axioms>[^\]]*)\]")
 AXIOM_NONE_RE = re.compile(r"'(?P<name>[^']+)' does not depend on any axioms")
 VERSION_RE = re.compile(r"version (\d+\.\d+\.\d+)")
 PACKAGES_DIR = "/deps/packages"
 BUILD_DIR = "/deps/build"
 META_DIR = "/deps/lean_meta"
+# RosettaLeanMeta is baked into the image for pure Docker deployments where the
+# host has no lake; a read-only /deps/lean_meta mount takes precedence when present.
+IMAGE_META_DIR = "/opt/rosettalean_meta/.lake/build/lib/lean"
 OUT_DIR = "/out"
+GIT_SAFE_DIRECTORY = {
+    "GIT_CONFIG_COUNT": "1",
+    "GIT_CONFIG_KEY_0": "safe.directory",
+    "GIT_CONFIG_VALUE_0": "*",
+}
 
 
 def _emit(report: dict) -> None:
@@ -81,13 +89,39 @@ def _installed_version() -> str | None:
 
 
 def _find_symlink(root: str) -> str | None:
-    for base, dirs, files in os.walk(root):
-        if base == root:
-            dirs[:] = [entry for entry in dirs if entry != ".git"]
-        for name in list(dirs) + list(files):
+    """Reject symlinks in the source tree, except official .lake cache internals.
+
+    Mathlib/batteries ship harmless symlinks inside .lake/packages (for example
+    batteries/docs/README.md -> ../README.md), and the official cache layout itself
+    is mounted read-only rather than copied. Those entries never reach the
+    writable work tree, so they are skipped. The source tree has a zero-symlink
+    red line, and .lake itself or .lake/packages being a symlink is still rejected.
+    """
+    root_abs = os.path.abspath(root)
+    lake_dir = os.path.join(root_abs, ".lake")
+    if os.path.islink(lake_dir):
+        return ".lake"
+    packages_dir = os.path.join(lake_dir, "packages")
+    if os.path.islink(packages_dir):
+        return ".lake/packages"
+    skip_relative = {".git", ".lake/packages", ".lake/build"}
+    for base, dirs, files in os.walk(root_abs):
+        relative_base = os.path.relpath(base, root_abs).replace("\\", "/")
+        kept: list[str] = []
+        for entry in dirs:
+            relative = (
+                entry
+                if relative_base == "."
+                else relative_base.rstrip("/") + "/" + entry
+            )
+            if relative in skip_relative:
+                continue
+            kept.append(entry)
+        dirs[:] = kept
+        for name in kept + list(files):
             path = os.path.join(base, name)
             if os.path.islink(path):
-                return os.path.relpath(path, root)
+                return os.path.relpath(path, root_abs)
     return None
 
 
@@ -141,6 +175,8 @@ def _lean_lib_paths() -> list[str]:
                 paths.append(lib)
     if os.path.isdir(META_DIR):
         paths.append(META_DIR)
+    elif os.path.isdir(IMAGE_META_DIR):
+        paths.append(IMAGE_META_DIR)
     return paths
 
 
@@ -249,6 +285,21 @@ def _scan_sorry(results: list[dict]) -> list[str]:
     return warnings
 
 
+def _permission_hint(results: list[dict]) -> str:
+    """Explain the concrete fix when the cache is unreadable by UID 1000."""
+    output = "\n".join(
+        str(item.get("stdout") or "") + "\n" + str(item.get("stderr") or "")
+        for item in results
+    )
+    if ".olean" in output and ("Permission denied" in output or "permission denied" in output):
+        quote = chr(96)
+        return (
+            "Lean cache .olean files are not readable by the sandbox user: run "
+            + quote + "chmod -R a+rX .lake" + quote + " on the host checkout before invoking the sandbox"
+        )
+    return ""
+
+
 def _emit_report(payload: dict) -> int:
     _emit(payload)
     return 0 if payload.get("ok") else 1
@@ -318,6 +369,7 @@ def main(argv: list[str]) -> int:
         "ELAN_HOME": os.environ.get("ELAN_HOME", "/opt/elan"),
         "LEAN_ABORT_ON_PANIC": "1",
         "LEAN_NUM_THREADS": "1",
+        **GIT_SAFE_DIRECTORY,
     }
     extra_path = _lean_lib_paths()
     if extra_path:
@@ -353,6 +405,7 @@ def main(argv: list[str]) -> int:
                 "axiom_results": [],
                 "axiom_problems": [] if outputs_available else ["probe produced no output artifact"],
                 "sorry_warnings": sorry_warnings,
+                "permission_hint": _permission_hint(results),
                 "duration_s": round(time.time() - started, 3),
             }
         )
@@ -423,6 +476,7 @@ def main(argv: list[str]) -> int:
             "axiom_results": axiom_results,
             "axiom_problems": axiom_problems,
             "sorry_warnings": sorry_warnings,
+            "permission_hint": _permission_hint(results),
             "duration_s": round(time.time() - started, 3),
         }
     )

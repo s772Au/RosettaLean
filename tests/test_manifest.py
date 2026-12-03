@@ -17,7 +17,7 @@ def test_example_manifest_is_valid(repo_root) -> None:
     assert manifest.claim_timeout_hours == 2
     assert manifest.theorems_root == "theorems"
     assert manifest.weights.total() == pytest.approx(1.0)
-    assert manifest.verifier_settings["memory_limit"] == "4g"
+    assert manifest.verifier_settings["memory_limit"] == "8g"
 
 
 def test_defaults_are_applied(tmp_path) -> None:

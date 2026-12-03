@@ -44,7 +44,7 @@ max_active_claims_per_user = 3
 trusted_claim_bots = ["github-actions[bot]"]
 
 [rsi]
-applies_to_labels = ["type:conjecture-rsi", "type:refactor-compress"]
+applies_to_labels = ["task:conjecture-rsi", "task:refactor-compress"]
 compression_metric = "ast_statement_ratio"
 min_compression_gain = 0.15
 require_cross_branch_bridge = {cross_branch}
