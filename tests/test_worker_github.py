@@ -24,7 +24,7 @@ from rosettalean_worker.config import (
     WorkerConfig,
     WorkerSettings,
 )
-from rosettalean_worker.github import GitHubClient, GitHubError, GitHubNotFound, IssueComment
+from rosettalean_worker.github import GitHubClient, GitHubError, GitHubNotFound, HttpResult, IssueComment
 
 from mock_github import MockGitHub
 
@@ -434,3 +434,46 @@ def test_list_open_issues_paginates_past_one_hundred_entries() -> None:
     issues = client.list_open_issues("OpenPolymath", "openpolymath", limit=10**9)
     assert len(issues) == 105
     assert len(calls) == 2
+
+
+def test_get_issue_distinguishes_pull_requests() -> None:
+    def transport(method, url, headers, body, timeout):
+        if url.endswith("/issues/1"):
+            return HttpResult(
+                200,
+                {},
+                json.dumps(
+                    {
+                        "number": 1,
+                        "title": "Real issue",
+                        "body": "",
+                        "labels": [],
+                        "state": "closed",
+                        "user": {"login": "alice"},
+                        "created_at": "2026-01-01T00:00:00Z",
+                    }
+                ),
+            )
+        return HttpResult(
+            200,
+            {},
+            json.dumps(
+                {
+                    "number": 2,
+                    "title": "A pull request",
+                    "body": "",
+                    "labels": [],
+                    "state": "closed",
+                    "user": {"login": "bob"},
+                    "created_at": "2026-01-01T00:00:00Z",
+                    "pull_request": {"url": "https://api.github.com/repos/o/r/pulls/2"},
+                }
+            ),
+        )
+
+    client = GitHubClient(
+        GitHubConfig(token="token", api="http://mock.invalid", login="alice"),
+        transport=transport,
+    )
+    assert client.get_issue("o", "r", 1).is_pull_request is False
+    assert client.get_issue("o", "r", 2).is_pull_request is True

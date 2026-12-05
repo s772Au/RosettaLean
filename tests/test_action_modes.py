@@ -55,8 +55,8 @@ class MockGitHubState:
         self.requests = []
         self.auth_failures = 0
 
-    def add_issue(self, number, *, labels=(), state="open", title="Task", body="", author="openpolymath-bot"):
-        self.issues[number] = {
+    def add_issue(self, number, *, labels=(), state="open", title="Task", body="", author="openpolymath-bot", is_pr=False):
+        payload = {
             "number": number,
             "title": title,
             "body": body,
@@ -66,6 +66,11 @@ class MockGitHubState:
             "created_at": _iso(-3600),
             "html_url": "https://example.test/" + self.owner + "/" + self.repo + "/issues/" + str(number),
         }
+        if is_pr:
+            payload["pull_request"] = {
+                "url": "https://example.test/pulls/" + str(number),
+            }
+        self.issues[number] = payload
         self.comments.setdefault(number, [])
 
     def add_comment(self, number, body, *, author="alice", created_at=None):
@@ -1336,20 +1341,30 @@ def test_attribution_sync_reconciles_closed_issue_labels_from_commit_and_pr_body
         "  rcases Nat.exists_infinite_primes n with \u27e8p, hpn, hp\u27e9\n  refine \u27e8p, hpn, hp\u27e9",
     )
     (root / LEAN_PATH).write_text(head_lean, encoding="utf-8")
-    # Merge commit message only closes #2; PR #10 body (fetched via API) closes #3.
-    head = commit_all(root, "Merge PR #10 (Closes #2)", name="Bob Stone", email="bob@example.com")
+    # Merge commit message closes #2, #99, #6, #7; PR #10 body (fetched via API) closes #3 and #4.
+    head = commit_all(
+        root,
+        "Merge PR #10 (Closes #2, Closes #99, Closes #6, Closes #7)",
+        name="Bob Stone",
+        email="bob@example.com",
+    )
     report_dir = tmp_path / "reports"
     report_dir.mkdir()
 
     with MockGitHub() as gh:
+        meta_match = f"<!-- rosettalean:meta\nlean_file: {LEAN_PATH}\n-->"
+        gh.add_issue(2, state="closed", labels=["status:open", "claimed"], body=meta_match)
+        gh.add_issue(3, state="closed", labels=["status:open", "claimed"], body=meta_match)
+        gh.add_issue(4, state="open", labels=["status:open", "claimed"], body=meta_match)
+        # Red-team P1 PoCs: unrelated closed bug without meta (#99), closed issue for untouched file (#6), closed PR (#7).
+        gh.add_issue(99, state="closed", labels=["bug", "status:open"], body="Ordinary bug report")
         gh.add_issue(
-            2,
+            6,
             state="closed",
             labels=["status:open", "claimed"],
-            body=f"<!-- rosettalean:meta\nlean_file: {LEAN_PATH}\n-->",
+            body="<!-- rosettalean:meta\nlean_file: theorems/seed_inequalities/amgm_two.lean\n-->",
         )
-        gh.add_issue(3, state="closed", labels=["status:open", "claimed"])
-        gh.add_issue(4, state="open", labels=["status:open", "claimed"])
+        gh.add_issue(7, state="closed", labels=["status:open"], body=meta_match, is_pr=True)
         gh.state.commit_pulls[head] = [{"number": 10, "title": "Close #3", "body": "Fixes #3 and Closes #4"}]
         env = _env(
             root,
@@ -1366,8 +1381,11 @@ def test_attribution_sync_reconciles_closed_issue_labels_from_commit_and_pr_body
         assert proc.returncode == 0, proc.stdout + proc.stderr
         assert gh.labels(2) == {"status:verified"}
         assert gh.labels(3) == {"status:verified"}
-        # Still-open issue #4 must NOT be touched.
+        # Still-open issue #4 and all non-matching closed items (#99, #6, #7) must NOT be touched.
         assert gh.labels(4) == {"status:open", "claimed"}
+        assert gh.labels(99) == {"bug", "status:open"}
+        assert gh.labels(6) == {"status:open", "claimed"}
+        assert gh.labels(7) == {"status:open"}
         report = _read_json(report_dir / "attribution-sync.json")
         assert report["ok"] is True
         assert {item["issue"] for item in report["closed_issues"]} == {2, 3}
@@ -1396,7 +1414,12 @@ def test_attribution_sync_degrades_gracefully_without_issues_write(tmp_path):
 
     with MockGitHub() as gh:
         gh.state.forbid_label_writes = True
-        gh.add_issue(2, state="closed", labels=["status:open", "claimed"])
+        gh.add_issue(
+            2,
+            state="closed",
+            labels=["status:open", "claimed"],
+            body=f"<!-- rosettalean:meta\nlean_file: {LEAN_PATH}\n-->",
+        )
         env = _env(
             root,
             report_dir,
@@ -1620,3 +1643,36 @@ def test_attribution_sync_all_flag_and_md_only_change(tmp_path):
     report_all = _read_json(report_dir / "attribution-sync.json")
     assert report_all["synced"] == 1
     assert report_all["changed_paths"] == [LEAN_PATH]
+
+
+def test_write_trajectory_index_escapes_toml_strings(tmp_path, monkeypatch):
+    import importlib
+    import tomllib
+
+    if str(SCRIPTS) not in sys.path:
+        sys.path.insert(0, str(SCRIPTS))
+    sync = importlib.import_module("attribution_sync")
+    root = tmp_path / "repo"
+    (root / "trajectories").mkdir(parents=True)
+    monkeypatch.setattr(sync, "ROOT", root)
+    monkeypatch.setattr(sync, "_verified_lean_files", lambda _m: [])
+    manifest = type("Manifest", (), {"theorems_root": "theorems", "trajectory_root": "trajectories"})()
+    processed = [
+        {
+            "lean_file": 'theorems/demo/a"b.lean',
+            "dag": {
+                "target": {"name": "a"},
+                "nodes": [{"id": "a", "kind": "theorem", "layer": "project", "depends_on": []}],
+                "edges": [],
+                "roots": ["a"],
+                "sbom": {"infrastructure": [], "project": ["a"]},
+                "metrics": {"node_count": 1, "edge_count": 0, "infrastructure_count": 0, "project_count": 1, "max_depth": 0},
+                "generator": {"backend": "lean-meta-docker", "version": "0.1.0"},
+            },
+        }
+    ]
+    index_path = sync._write_trajectory_index(processed, manifest, '2026-01-01"T00:00:00Z')
+    assert index_path is not None
+    parsed = tomllib.loads(index_path.read_text(encoding="utf-8"))
+    assert parsed["generated_at"] == '2026-01-01"T00:00:00Z'
+    assert parsed["trajectory"][0]["theorem_file"] == 'theorems/demo/a"b.lean'

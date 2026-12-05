@@ -208,3 +208,63 @@ def test_spec_example_dag_is_valid(repo_root) -> None:
 def test_dag_requires_roots() -> None:
     with pytest.raises(ValueError, match="no valid root"):
         finalize_dag({"nodes": [{"id": "x", "layer": "project", "depends_on": []}], "roots": ["missing"]})
+
+
+def test_extract_artifacts_docker_backend_sets_generator_backend(tmp_path) -> None:
+    fixture = build_downstream_repo(tmp_path, proved=True)
+
+    class FakeSandbox:
+        def extract_dag_tree(self, repo_root, lean_file, source, lean_name, local_names, *, meta_lib_dir=None, timeout=None):
+            raw_dag = {
+                "schema_version": "1.0",
+                "target": {"name": lean_name, "kind": "theorem", "source_file": "", "statement": ""},
+                "generator": {"backend": "lean-meta", "version": "0.1.0", "toolchain": ""},
+                "generated_at": "2026-01-01T00:00:00Z",
+                "nodes": [
+                    {
+                        "id": lean_name,
+                        "short": "exists_prime_gt",
+                        "kind": "theorem",
+                        "layer": "project",
+                        "declared_in_repo": True,
+                        "expr_size": 10,
+                        "statement_size": 4,
+                        "proof_size": 6,
+                        "depth": 0,
+                        "fanout": 0,
+                        "is_root": True,
+                        "depends_on": ["Nat.exists_infinite_primes"],
+                    },
+                    {
+                        "id": "Nat.exists_infinite_primes",
+                        "short": "exists_infinite_primes",
+                        "kind": "theorem",
+                        "layer": "infrastructure",
+                        "declared_in_repo": False,
+                        "expr_size": 5,
+                        "statement_size": 5,
+                        "proof_size": 0,
+                        "depth": 0,
+                        "fanout": 0,
+                        "is_root": False,
+                        "depends_on": [],
+                    },
+                ],
+                "edges": [{"from": lean_name, "to": "Nat.exists_infinite_primes", "kind": "value"}],
+                "roots": [lean_name],
+                "sbom": {"infrastructure": ["Nat.exists_infinite_primes"], "project": [lean_name]},
+                "metrics": {"node_count": 2, "edge_count": 1, "infrastructure_count": 1, "project_count": 1, "max_depth": 1},
+            }
+            return raw_dag, None
+
+    result = extract_artifacts(
+        root=fixture.path,
+        lean_file="theorems/number_theory/primes.lean",
+        lean_name="OpenPolymath.NumberTheory.exists_prime_gt",
+        backend="lean",
+        sandbox=FakeSandbox(),
+        meta_lib_dir=tmp_path,
+    )
+    assert result.backend == "lean-meta-docker"
+    assert result.dag["generator"]["backend"] == "lean-meta-docker"
+    assert validate_dag(result.dag) == []

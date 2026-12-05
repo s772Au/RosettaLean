@@ -100,6 +100,7 @@ class Issue:
     author: str
     created_at: str
     html_url: str = ""
+    is_pull_request: bool = False
 
     @property
     def is_open(self) -> bool:
@@ -519,6 +520,7 @@ class GitHubClient:
             author=str((item.get("user") or {}).get("login", "")),
             created_at=str(item.get("created_at", "")),
             html_url=str(item.get("html_url", "")),
+            is_pull_request="pull_request" in item,
         )
 
     def list_comments(self, owner: str, repo: str, number: int, *, limit: int = 200) -> list[IssueComment]:

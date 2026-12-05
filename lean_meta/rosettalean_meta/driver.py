@@ -367,6 +367,7 @@ def extract_with_sandbox(
         meta_lib_dir=meta_lib_dir,
         timeout=timeout,
     )
+    dag.setdefault("generator", {})["backend"] = "lean-meta-docker"
     dag = _normalize_lean_dag(dag, root=root, lean_file=lean_file, lean_name=lean_name, theorems_root=theorems_root)
     return dag, tree
 
@@ -445,6 +446,7 @@ def extract_artifacts(
                 timeout=timeout,
                 theorems_root=theorems_root,
             )
+            dag.setdefault("generator", {})["backend"] = "lean-meta-docker"
             return ExtractionResult(dag=dag, proof_tree=tree, backend="lean-meta-docker", warnings=warnings)
         except (SandboxError, SandboxUnavailable, LeanMetaUnavailable, LeanMetaError) as exc:
             if backend == "lean":
