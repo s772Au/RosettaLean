@@ -409,6 +409,12 @@ def check_pr(
     lean_changed, docs_changed = changed_pairs(patches)
     lean_set = set(lean_changed)
     doc_set = set(docs_changed)
+    checked_pairs: set[str] = set()
+
+    def _record_pair(stem: str) -> None:
+        if stem not in checked_pairs:
+            checked_pairs.add(stem)
+            report.pairs_checked += 1
 
     seen_lean: set[str] = set()
     for patch in changed_lean_files(patches):
@@ -445,6 +451,7 @@ def check_pr(
                 )
             )
             continue
+        _record_pair(norm[: -len(".lean")])
         if pair.doc_path not in doc_set:
             report.violations.append(
                 _v(
@@ -462,7 +469,9 @@ def check_pr(
         if doc in seen_docs:
             continue
         seen_docs.add(doc)
-        lean_peer = doc[: -len(".md")] + ".lean"
+        stem = doc[: -len(".md")]
+        _record_pair(stem)
+        lean_peer = stem + ".lean"
         if lean_peer not in lean_set:
             report.violations.append(
                 _v(

@@ -653,3 +653,237 @@ def test_entrypoint_builds_local_imports_before_compile_and_extract(tmp_path, mo
     monkeypatch.setenv("ROSETTALEAN_MODE", "compile")
     monkeypatch.setenv("ROSETTALEAN_AXIOM_TARGETS", json.dumps({"theorems/seed/target.lean": ["t"]}))
     assert entrypoint.main(["entrypoint", "theorems/seed/target.lean"]) == 1
+
+
+# --------------------------------------------------------------------------- #
+# Same-backend lean-meta-docker base DAG extraction & symlink safety
+# --------------------------------------------------------------------------- #
+def test_base_dag_for_rsi_uses_docker_extractor_and_passes_deps_root(tmp_path, monkeypatch) -> None:
+    import rosettalean_meta.driver as meta_driver
+    from rosettalean_verifier.manifest import Manifest
+    from helpers import commit_all, init_git_repo, manifest_text, write_repo
+
+    lean_path = "theorems/seed_inequalities/cauchy_schwarz.lean"
+    doc_path = "theorems/seed_inequalities/cauchy_schwarz.md"
+    base_lean = (
+        "import Mathlib\n"
+        "namespace OpenPolymath.SeedInequalities\n"
+        "theorem cauchy_schwarz_two (a b c d : ℝ) : True := by\n"
+        "  have h1 : True := trivial\n"
+        "  exact h1\n"
+        "end OpenPolymath.SeedInequalities\n"
+    )
+    head_lean = (
+        "import Mathlib\n"
+        "namespace OpenPolymath.SeedInequalities\n"
+        "theorem cauchy_schwarz_two (a b c d : ℝ) : True := trivial\n"
+        "end OpenPolymath.SeedInequalities\n"
+    )
+    repo = write_repo(
+        tmp_path / "repo",
+        {
+            lean_path: base_lean,
+            doc_path: _cauchy_doc("verified"),
+            "lakefile.toml": 'name = "openpolymath"\n',
+        },
+        manifest=manifest_text(cross_branch=True),
+    )
+    (repo / ".lake" / "packages").mkdir(parents=True)
+    (repo / ".lake" / "build").mkdir(parents=True)
+    init_git_repo(repo)
+    base = commit_all(repo, "verified base")
+    (repo / lean_path).write_text(head_lean, encoding="utf-8")
+    commit_all(repo, "head refactor")
+
+    seen: dict[str, object] = {}
+
+    class FakeSandbox:
+        network_enforced = True
+
+        def available(self) -> bool:
+            return True
+
+        def extract_dag_tree(
+            self,
+            repo_root,
+            relative,
+            source_text,
+            lean_name,
+            local_names,
+            *,
+            meta_lib_dir=None,
+            timeout=None,
+            deps_root=None,
+        ):
+            stage = Path(repo_root)
+            seen["repo_root"] = stage
+            seen["deps_root"] = deps_root
+            seen["source_text"] = source_text
+            seen["has_toolchain"] = (stage / "lean-toolchain").is_file()
+            seen["has_lakefile"] = (stage / "lakefile.toml").is_file()
+            seen["has_symlinks"] = any(p.is_symlink() for p in stage.rglob("*"))
+            raw_dag = {
+                "schema_version": "1.0",
+                "target": {"name": lean_name, "kind": "theorem", "source_file": relative, "statement": ""},
+                "generator": {"backend": "lean-meta", "version": "0.1.0", "toolchain": ""},
+                "generated_at": "2026-01-01T00:00:00Z",
+                "nodes": [
+                    {
+                        "id": lean_name,
+                        "short": "cauchy_schwarz_two",
+                        "kind": "theorem",
+                        "layer": "project",
+                        "declared_in_repo": True,
+                        "expr_size": 120,
+                        "statement_size": 20,
+                        "proof_size": 100,
+                        "depth": 0,
+                        "fanout": 0,
+                        "is_root": True,
+                        "depends_on": [],
+                    }
+                ],
+                "edges": [],
+                "roots": [lean_name],
+                "sbom": {"infrastructure": [], "project": [lean_name]},
+                "metrics": {"node_count": 1, "edge_count": 0, "infrastructure_count": 0, "project_count": 1, "max_depth": 0},
+            }
+            return raw_dag, None
+
+    monkeypatch.setattr(meta_driver, "ensure_lean_meta", lambda *a, **kw: None)
+    common_mod = _action_script("common")
+    attribution = _action_script("attribution")
+    monkeypatch.setattr(common_mod, "ROOT", repo.resolve())
+    monkeypatch.setattr(attribution, "ROOT", repo.resolve())
+    monkeypatch.setenv("BASE_SHA", base)
+
+    manifest = Manifest.load(repo / "rosettalean.toml")
+    head_report = {
+        "backend": "lean-meta-docker",
+        "modules": [
+            {
+                "file": lean_path,
+                "root": "OpenPolymath.SeedInequalities.cauchy_schwarz_two",
+                "backend": "lean-meta-docker",
+            }
+        ],
+        "warnings": [],
+    }
+    base_status, base_dag = attribution._base_dag_for_rsi(
+        manifest,
+        base,
+        [lean_path],
+        head_report,
+        backend="auto",
+        sandbox=FakeSandbox(),
+    )
+    assert base_status == "verified"
+    assert base_dag is not None
+    assert base_dag["generator"]["backend"] == "lean-meta-docker"
+    assert seen["repo_root"] != repo.resolve()
+    assert seen["deps_root"] == repo.resolve()
+    assert "have h1 : True := trivial" in str(seen["source_text"])
+    assert seen["has_toolchain"] is True
+    assert seen["has_lakefile"] is True
+    assert seen["has_symlinks"] is False
+
+    # Fail closed against incompatible scales: if sandbox fails under backend="auto",
+    # _base_dag_for_rsi never returns a source-heuristic base DAG for a lean-meta-docker head.
+    class FailingSandbox(FakeSandbox):
+        def extract_dag_tree(self, *args, **kwargs):
+            raise _sandbox_module().SandboxError("docker probe failed")
+
+    warn_report = {
+        "backend": "lean-meta-docker",
+        "modules": list(head_report["modules"]),
+        "warnings": [],
+    }
+    status2, dag2 = attribution._base_dag_for_rsi(
+        manifest,
+        base,
+        [lean_path],
+        warn_report,
+        backend="auto",
+        sandbox=FailingSandbox(),
+    )
+    assert status2 == "verified"
+    assert dag2 is None
+    assert any("does not match head backend" in w or "failed" in w for w in warn_report["warnings"])
+
+    # When head itself used source-heuristic, base uses extract_dag_from_source.
+    source_head_report = {
+        "backend": "source-heuristic",
+        "modules": [
+            {
+                "file": lean_path,
+                "root": "OpenPolymath.SeedInequalities.cauchy_schwarz_two",
+                "backend": "source-heuristic",
+            }
+        ],
+        "warnings": [],
+    }
+    status3, dag3 = attribution._base_dag_for_rsi(
+        manifest,
+        base,
+        [lean_path],
+        source_head_report,
+        backend="auto",
+        sandbox=FakeSandbox(),
+    )
+    assert status3 == "verified"
+    assert dag3 is not None
+    assert dag3["generator"]["backend"] == "source-heuristic"
+
+
+def test_base_dag_for_rsi_rejects_symlink_in_base_tree(tmp_path, monkeypatch) -> None:
+    import subprocess
+    from rosettalean_verifier.manifest import Manifest
+    from helpers import commit_all, init_git_repo, manifest_text, run_git, write_repo
+
+    lean_path = "theorems/seed_inequalities/cauchy_schwarz.lean"
+    doc_path = "theorems/seed_inequalities/cauchy_schwarz.md"
+    base_lean = (
+        "import Mathlib\n"
+        "namespace OpenPolymath.SeedInequalities\n"
+        "theorem cauchy_schwarz_two (a b c d : ℝ) : True := trivial\n"
+        "end OpenPolymath.SeedInequalities\n"
+    )
+    repo = write_repo(
+        tmp_path / "repo",
+        {
+            lean_path: base_lean,
+            doc_path: _cauchy_doc("verified"),
+            "lakefile.toml": 'name = "openpolymath"\n',
+        },
+        manifest=manifest_text(),
+    )
+    init_git_repo(repo)
+    run_git(repo, ["add", "-A"])
+    blob = subprocess.run(
+        ["git", "hash-object", "-w", "--stdin"],
+        cwd=str(repo),
+        input="/etc/passwd",
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    run_git(repo, ["update-index", "--add", "--cacheinfo", f"120000,{blob.stdout.strip()},theorems/evil_link.lean"])
+    run_git(repo, ["commit", "-q", "-m", "base with symlink in tree"])
+    base = run_git(repo, ["rev-parse", "HEAD"]).stdout.strip()
+
+    common_mod = _action_script("common")
+    attribution = _action_script("attribution")
+    monkeypatch.setattr(common_mod, "ROOT", repo.resolve())
+    monkeypatch.setattr(attribution, "ROOT", repo.resolve())
+    monkeypatch.setenv("BASE_SHA", base)
+
+    manifest = Manifest.load(repo / "rosettalean.toml")
+    report = {
+        "backend": "source-heuristic",
+        "modules": [{"file": lean_path, "root": "OpenPolymath.SeedInequalities.cauchy_schwarz_two"}],
+        "warnings": [],
+    }
+    status, dag = attribution._base_dag_for_rsi(manifest, base, [lean_path], report)
+    assert status == "verified"
+    assert dag is None
+    assert any("symbolic link" in w for w in report["warnings"])

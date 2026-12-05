@@ -594,10 +594,12 @@ class DockerSandbox:
         out_dir: str | Path,
         name: str | None = None,
         allow_sorry: bool = False,
+        deps_root: str | Path | None = None,
     ) -> list[str]:
         """Return the docker argv for in-container extraction probes."""
         cfg = self.config
         repo = str(Path(repo_root).resolve())
+        deps = str(Path(deps_root).resolve()) if deps_root is not None else repo
         meta_lib = str(Path(meta_lib_dir).resolve()) if meta_lib_dir is not None else ""
         out = str(Path(out_dir).resolve())
         argv = [self.config.docker_bin, "run", "--rm"]
@@ -623,10 +625,10 @@ class DockerSandbox:
             # entrypoint falls back to the library baked into the image.
             argv += ["-v", f"{meta_lib}:/deps/lean_meta:ro"]
         argv += ["-v", f"{out}:/out:rw"]
-        packages = Path(repo) / ".lake" / "packages"
+        packages = Path(deps) / ".lake" / "packages"
         if packages.is_dir():
             argv += ["-v", f"{packages}:/deps/packages:ro"]
-        build = Path(repo) / ".lake" / "build"
+        build = Path(deps) / ".lake" / "build"
         if build.is_dir():
             argv += ["-v", f"{build}:/deps/build:ro"]
         argv += [cfg.image]
@@ -641,6 +643,7 @@ class DockerSandbox:
         seed_outputs: Mapping[str, str] | None = None,
         allow_sorry: bool = False,
         timeout: float | None = None,
+        deps_root: str | Path | None = None,
     ) -> "SandboxExtraction":
         """Run probe modules inside the network-disabled container.
 
@@ -681,6 +684,7 @@ class DockerSandbox:
                 meta_lib_dir=meta_lib_dir,
                 out_dir=out_dir,
                 allow_sorry=allow_sorry,
+                deps_root=deps_root,
             )
             started = time.monotonic()
             timeout_s = float(timeout if timeout is not None else self.config.timeout_seconds)
@@ -789,6 +793,7 @@ class DockerSandbox:
         *,
         meta_lib_dir: str | Path | None = None,
         timeout: float | None = None,
+        deps_root: str | Path | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any] | None]:
         """Extract #rosettalean_dag and #rosettalean_tree artifacts inside Docker."""
         digest = hashlib.sha256((str(lean_file) + lean_name + source_text).encode("utf-8")).hexdigest()[:12]
@@ -809,6 +814,7 @@ class DockerSandbox:
             seed_outputs={locals_name: "\n".join(local_names) + "\n"},
             meta_lib_dir=meta_lib_dir,
             timeout=timeout,
+            deps_root=deps_root,
         )
         if not extraction.ok:
             raise SandboxError(

@@ -288,3 +288,77 @@ def test_compile_result_rendering() -> None:
     )
     assert "a.lean:1:2" in result.render()
     assert result.to_dict()["backend"] == "docker"
+
+
+def test_build_extract_argv_uses_deps_root_and_preserves_security_flags(tmp_path) -> None:
+    base_stage = tmp_path / "base_stage"
+    base_stage.mkdir()
+    deps_root = tmp_path / "deps_root"
+    (deps_root / ".lake" / "packages").mkdir(parents=True)
+    (deps_root / ".lake" / "build").mkdir(parents=True)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+
+    sandbox = DockerSandbox(SandboxConfig(image="rosettalean/verifier:test"))
+    argv = sandbox.build_extract_argv(
+        base_stage,
+        ["_probe.lean"],
+        out_dir=out_dir,
+        deps_root=deps_root,
+    )
+    assert "--network=none" in argv
+    assert "--read-only" in argv
+    assert "--cap-drop=ALL" in argv
+    assert "--security-opt=no-new-privileges" in argv
+    assert f"{base_stage.resolve()}:/src:ro" in argv
+    assert f"{(deps_root / '.lake' / 'packages').resolve()}:/deps/packages:ro" in argv
+    assert f"{(deps_root / '.lake' / 'build').resolve()}:/deps/build:ro" in argv
+    assert f"{out_dir.resolve()}:/out:rw" in argv
+
+
+def test_extract_dag_tree_forwards_deps_root_to_run_extraction(tmp_path, monkeypatch) -> None:
+    base_stage = tmp_path / "base_stage"
+    base_stage.mkdir()
+    deps_root = tmp_path / "deps_root"
+    deps_root.mkdir()
+    seen: dict[str, object] = {}
+
+    sandbox = DockerSandbox(SandboxConfig(image="rosettalean/verifier:test"))
+
+    def fake_run_extraction(
+        self,
+        repo_root,
+        probes,
+        *,
+        meta_lib_dir=None,
+        seed_outputs=None,
+        allow_sorry=False,
+        timeout=None,
+        deps_root=None,
+    ):
+        seen["repo_root"] = repo_root
+        seen["deps_root"] = deps_root
+        dag_name = next(name for name in probes.values() for name in [name.split('/out/')[1].split('"')[0]])
+        from rosettalean_verifier.sandbox import SandboxExtraction
+
+        return SandboxExtraction(
+            ok=True,
+            report={"ok": True},
+            outputs={dag_name: '{"nodes": []}'},
+            stdout="",
+            stderr="",
+            duration_s=0.01,
+        )
+
+    monkeypatch.setattr(DockerSandbox, "run_extraction", fake_run_extraction)
+    dag, _ = sandbox.extract_dag_tree(
+        base_stage,
+        "theorems/x.lean",
+        "theorem x : True := trivial\n",
+        "x",
+        ["x"],
+        deps_root=deps_root,
+    )
+    assert dag == {"nodes": []}
+    assert seen["repo_root"] == base_stage
+    assert seen["deps_root"] == deps_root

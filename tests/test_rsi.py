@@ -570,3 +570,146 @@ def test_cli_rsi_rejects_bad_anchor_file_and_bad_dag(tmp_path, capsys) -> None:
     missing = tmp_path / "missing.json"
     assert main(["rsi", "--dag", str(missing)]) == 2
 
+
+# --------------------------------------------------------------------------- #
+# label separation: task:refactor-compress vs task:conjecture-rsi
+# --------------------------------------------------------------------------- #
+def _single_domain_dag(root_proof: int, mid_proof: int) -> dict:
+    root = "Proj.seed_inequalities.root"
+    mid = "Proj.seed_inequalities.mid"
+    infra = "Mathlib.Data.Real.Basic"
+    return make_dag(
+        root,
+        [
+            make_node(
+                root,
+                module="theorems.seed_inequalities.cauchy_schwarz",
+                statement_size=10,
+                proof_size=root_proof,
+                depends_on=(mid,),
+                short="root",
+            ),
+            make_node(
+                mid,
+                module="theorems.seed_inequalities.amgm_two",
+                statement_size=10,
+                proof_size=mid_proof,
+                depends_on=(infra,),
+                short="mid",
+            ),
+            make_node(
+                infra,
+                module="Mathlib.Data.Real.Basic",
+                layer="infrastructure",
+                statement_size=4,
+                proof_size=0,
+            ),
+        ],
+    )
+
+
+def test_refactor_compress_label_allows_single_domain_with_sufficient_gain() -> None:
+    base = _single_domain_dag(30, 30)
+    head = _single_domain_dag(10, 10)
+    report = evaluate_rsi(
+        head,
+        min_compression_gain=0.15,
+        require_cross_branch_bridge=True,
+        base_dag=base,
+        base_status="verified",
+        applies_to_labels=["task:conjecture-rsi", "task:refactor-compress"],
+        labels=["task:refactor-compress"],
+    )
+    assert report.ok is True, report.to_dict()
+    assert report.violations == []
+    assert report.details["scope"]["in_scope"] is True
+    assert report.details["scope"]["mode"] == "refactor_single_branch"
+    assert report.details["gates"]["compression_gain"]["status"] == "passed"
+    cross = report.details["gates"]["cross_branch_bridge"]
+    assert cross["status"] == "informational"
+    assert cross["scope"] == "refactor_single_branch"
+    assert any(item["rule"] == RULE_CROSS_BRANCH_BRIDGE for item in report.details["informational_violations"])
+
+
+def test_refactor_compress_label_still_enforces_compression_anchor_and_trivial() -> None:
+    base = _single_domain_dag(10, 10)
+    uncompressed = _single_domain_dag(10, 10)
+    failed_gain = evaluate_rsi(
+        uncompressed,
+        min_compression_gain=0.15,
+        require_cross_branch_bridge=True,
+        base_dag=base,
+        base_status="verified",
+        applies_to_labels=["task:conjecture-rsi", "task:refactor-compress"],
+        labels=["task:refactor-compress"],
+    )
+    assert failed_gain.ok is False
+    assert [v.rule for v in failed_gain.violations] == [RULE_COMPRESSION_GAIN]
+    assert failed_gain.details["gates"]["cross_branch_bridge"]["status"] == "informational"
+
+    # Human anchor distance and trivial_identity_policy=reject remain enforced.
+    long_dag = anchor_dag(3)
+    failed_anchor = evaluate_rsi(
+        long_dag,
+        require_cross_branch_bridge=True,
+        max_human_anchor_distance=2,
+        anchors={"Proj.combinatorics.n3"},
+        applies_to_labels=["task:conjecture-rsi", "task:refactor-compress"],
+        labels=["task:refactor-compress"],
+    )
+    assert failed_anchor.ok is False
+    assert [v.rule for v in failed_anchor.violations] == [RULE_HUMAN_ANCHOR_DISTANCE]
+
+    failed_trivial = evaluate_rsi(
+        trivial_dag(),
+        require_cross_branch_bridge=True,
+        trivial_identity_policy="reject",
+        applies_to_labels=["task:conjecture-rsi", "task:refactor-compress"],
+        labels=["task:refactor-compress"],
+    )
+    assert failed_trivial.ok is False
+    assert [v.rule for v in failed_trivial.violations] == [RULE_TRIVIAL_IDENTITY]
+
+
+def test_conjecture_rsi_label_enforces_cross_branch_bridge() -> None:
+    base = _single_domain_dag(30, 30)
+    head = _single_domain_dag(10, 10)
+    single_domain = evaluate_rsi(
+        head,
+        min_compression_gain=0.15,
+        require_cross_branch_bridge=True,
+        base_dag=base,
+        base_status="verified",
+        applies_to_labels=["task:conjecture-rsi", "task:refactor-compress"],
+        labels=["task:conjecture-rsi"],
+    )
+    assert single_domain.ok is False
+    assert [v.rule for v in single_domain.violations] == [RULE_CROSS_BRANCH_BRIDGE]
+    assert single_domain.details["gates"]["cross_branch_bridge"]["status"] == "failed"
+
+    # Having both labels still enforces cross_branch_bridge.
+    both_labels = evaluate_rsi(
+        head,
+        min_compression_gain=0.15,
+        require_cross_branch_bridge=True,
+        base_dag=base,
+        base_status="verified",
+        applies_to_labels=["task:conjecture-rsi", "task:refactor-compress"],
+        labels=["task:refactor-compress", "task:conjecture-rsi"],
+    )
+    assert both_labels.ok is False
+    assert [v.rule for v in both_labels.violations] == [RULE_CROSS_BRANCH_BRIDGE]
+
+    # Two-domain conjecture-rsi passes all gates.
+    two_domain = evaluate_rsi(
+        compression_dag(4, 6),
+        min_compression_gain=0.15,
+        require_cross_branch_bridge=True,
+        base_dag=compression_dag(8, 12),
+        base_status="verified",
+        applies_to_labels=["task:conjecture-rsi", "task:refactor-compress"],
+        labels=["task:conjecture-rsi"],
+    )
+    assert two_domain.ok is True
+    assert two_domain.details["gates"]["cross_branch_bridge"]["status"] == "passed"
+

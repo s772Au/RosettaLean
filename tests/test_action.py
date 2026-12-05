@@ -529,3 +529,95 @@ def test_static_admission_rejects_malicious_imported_helper(tmp_path) -> None:
     assert proc.returncode == 1
     report = json.loads((report_dir / "static-admission.json").read_text(encoding="utf-8"))
     assert any(v["file"] == "theorems/number_theory/helper.lean" for v in report["violations"])
+
+
+def test_attribution_refactor_compress_single_domain_enforces_gain_not_bridge(tmp_path) -> None:
+    from helpers import DOC_PLACEHOLDER
+
+    lean_path = "theorems/seed_inequalities/amgm.lean"
+    doc_path = "theorems/seed_inequalities/amgm.md"
+    verified_doc = (
+        DOC_PLACEHOLDER.replace("openpolymath.number_theory.exists_prime_gt", "openpolymath.seed_inequalities.amgm")
+        .replace("domain: number_theory", "domain: seed_inequalities")
+        .replace("theorems/number_theory/primes.lean", lean_path)
+        .replace("status: open_sorry", "status: verified")
+        .replace('trajectory_hash: ""', 'trajectory_hash: "sha256:' + "0" * 64 + '"')
+    )
+    base_lean = (
+        "import Mathlib\n"
+        "namespace OpenPolymath.SeedInequalities\n"
+        "theorem amgm_demo (x y : Nat) : x + y = y + x := by\n"
+        "  have h1 : x + y = y + x := Nat.add_comm x y\n"
+        "  have h2 : x + y = y + x := h1\n"
+        "  have h3 : x + y = y + x := h2\n"
+        "  exact h3\n"
+        "end OpenPolymath.SeedInequalities\n"
+    )
+    compressed_lean = (
+        "import Mathlib\n"
+        "namespace OpenPolymath.SeedInequalities\n"
+        "theorem amgm_demo (x y : Nat) : x + y = y + x := Nat.add_comm x y\n"
+        "end OpenPolymath.SeedInequalities\n"
+    )
+    root = write_repo(
+        tmp_path / "repo",
+        {
+            lean_path: base_lean,
+            doc_path: verified_doc,
+            "lakefile.toml": 'name = "openpolymath"\n',
+        },
+        manifest=manifest_text(cross_branch=True),
+    )
+    init_git_repo(root)
+    base = commit_all(root, "verified base")
+    (root / lean_path).write_text(compressed_lean, encoding="utf-8")
+    (root / doc_path).write_text(verified_doc + "\nCompressed.\n", encoding="utf-8")
+    commit_all(root, "compressed refactor")
+
+    report_dir = tmp_path / "reports"
+    report_dir.mkdir()
+    (report_dir / "changed-files.txt").write_text(f"{lean_path}\n{doc_path}\n", encoding="utf-8")
+    (report_dir / "change.diff").write_text(unified_diff(lean_path, base_lean, compressed_lean), encoding="utf-8")
+
+    proc = _run(
+        "attribution.py",
+        _env(
+            root,
+            report_dir,
+            IS_PR="true",
+            BASE_SHA=base,
+            PR_AUTHOR="alice",
+            EXTRACTOR_BACKEND="source",
+            PR_LABELS='["task:refactor-compress"]',
+        ),
+        cwd=root,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    report = json.loads((report_dir / "attribution.json").read_text(encoding="utf-8"))
+    assert report["ok"] is True
+    assert report["rsi"]["ok"] is True
+    assert report["rsi"]["details"]["gates"]["compression_gain"]["status"] == "passed"
+    assert report["rsi"]["details"]["gates"]["cross_branch_bridge"]["status"] == "informational"
+    assert report["rsi"]["details"]["gates"]["cross_branch_bridge"]["scope"] == "refactor_single_branch"
+
+    # When compression gain is below min_compression_gain (0.15), task:refactor-compress fails.
+    uncompressed_lean = base_lean + "\n-- comment only\n"
+    (root / lean_path).write_text(uncompressed_lean, encoding="utf-8")
+    (report_dir / "change.diff").write_text(unified_diff(lean_path, base_lean, uncompressed_lean), encoding="utf-8")
+    proc_fail = _run(
+        "attribution.py",
+        _env(
+            root,
+            report_dir,
+            IS_PR="true",
+            BASE_SHA=base,
+            PR_AUTHOR="alice",
+            EXTRACTOR_BACKEND="source",
+            PR_LABELS='["task:refactor-compress"]',
+        ),
+        cwd=root,
+    )
+    assert proc_fail.returncode == 1, proc_fail.stdout + proc_fail.stderr
+    fail_report = json.loads((report_dir / "attribution.json").read_text(encoding="utf-8"))
+    assert fail_report["ok"] is False
+    assert [v["rule"] for v in fail_report["rsi"]["violations"]] == ["compression_gain"]
