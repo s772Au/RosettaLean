@@ -429,7 +429,22 @@ def _trajectory_sha256(manifest: Any, lean_path: str) -> tuple[str, str]:
 
 
 def _parse_index_records(text: str) -> list[dict[str, str]]:
-    """Parse the simple [[trajectory]] blocks of an existing index.toml."""
+    """Parse the [[trajectory]] blocks of an existing index.toml."""
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError:
+        data = None
+    if isinstance(data, dict):
+        trajectory = data.get("trajectory")
+        if isinstance(trajectory, list):
+            records = [
+                {str(k): str(v) for k, v in item.items() if v is not None}
+                for item in trajectory
+                if isinstance(item, dict)
+            ]
+            return [record for record in records if record.get("theorem_file") or record.get("id")]
+        return []
+
     records: list[dict[str, str]] = []
     current: dict[str, str] | None = None
     for line in text.splitlines():
@@ -439,12 +454,20 @@ def _parse_index_records(text: str) -> list[dict[str, str]]:
                 records.append(current)
             current = {}
             continue
+        if stripped.startswith("[") and stripped.endswith("]"):
+            if current:
+                records.append(current)
+                current = None
+            continue
         if current is None or not stripped or stripped.startswith("#") or "=" not in stripped:
             continue
         key, _, value = stripped.partition("=")
         value = value.strip()
         if value.startswith('"') and value.endswith('"'):
-            value = value[1:-1]
+            try:
+                value = str(tomllib.loads(f"v = {value}")["v"])
+            except tomllib.TOMLDecodeError:
+                value = value[1:-1]
         current[key.strip()] = value
     if current:
         records.append(current)
@@ -524,17 +547,17 @@ def _write_trajectory_index(processed: list[dict[str, Any]], manifest: Any, now:
             f'status = "{_toml_str(record["status"])}"',
             "",
         ]
-    block = "\n".join(lines).rstrip() + "\n" + TRAJECTORY_INDEX_END + "\n"
+    block = "\n".join(lines).rstrip() + "\n" + TRAJECTORY_INDEX_END
     if index_path.is_file():
         text = index_path.read_text(encoding="utf-8")
         if TRAJECTORY_INDEX_START in text and TRAJECTORY_INDEX_END in text:
             start = text.index(TRAJECTORY_INDEX_START)
             end = text.index(TRAJECTORY_INDEX_END) + len(TRAJECTORY_INDEX_END)
-            updated = text[:start] + block + text[end:]
+            updated = text[:start] + block + (text[end:] or "\n")
         else:
-            updated = text.rstrip("\n") + "\n\n" + block
+            updated = text.rstrip("\n") + "\n\n" + block + "\n"
     else:
-        updated = "# RosettaLean trajectory index\n\n" + block
+        updated = "# RosettaLean trajectory index\n\n" + block + "\n"
     index_path.write_text(updated, encoding="utf-8")
     return index_path
 
@@ -563,12 +586,13 @@ def _write_papers_sbom(processed: list[dict[str, Any]], manifest: Any, now: str)
             f'dag_hash = "{_toml_str(canonical_dag_hash(dag) if dag else "")}"',
             f'backend = "{_toml_str(dag_backend)}"',
             f'joint_attribution = "{_toml_str(manifest.joint_attribution)}"',
+            f"infrastructure_count = {len(infrastructure)}",
             "",
             "[infrastructure]",
         ]
         for name in infrastructure:
             lines.append(f'"{_toml_str(name)}" = true')
-        lines += ["", f"infrastructure_count = {len(infrastructure)}", ""]
+        lines.append("")
         target.write_text("\n".join(lines), encoding="utf-8")
         written += 1
     return papers if written else None
@@ -599,10 +623,20 @@ def _sbom_repair_candidates(
         except (OSError, tomllib.TOMLDecodeError):
             candidates.append(lean_path)
             continue
+        infra_table = data.get("infrastructure")
+        raw_count = data.get("infrastructure_count")
+        if (
+            (isinstance(infra_table, dict) and "infrastructure_count" in infra_table)
+            or raw_count is None
+            or isinstance(raw_count, bool)
+        ):
+            candidates.append(lean_path)
+            continue
         try:
-            count = int(data.get("infrastructure_count") or 0)
+            count = int(raw_count)
         except (TypeError, ValueError):
-            count = 0
+            candidates.append(lean_path)
+            continue
         recorded_backend = str(data.get("backend") or "").strip()
         if count == 0 and recorded_backend != "lean-meta-docker":
             candidates.append(lean_path)

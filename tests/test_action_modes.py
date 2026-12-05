@@ -14,6 +14,7 @@ import os
 import subprocess
 import sys
 import threading
+import tomllib
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -1186,7 +1187,10 @@ def test_attribution_sync_preserves_authors_prose_and_updates_index_and_papers(t
     papers = sorted((root / "papers" / "sbom").glob("*.toml"))
     assert papers, "papers/sbom toml should be generated when the directory exists"
     paper_text = papers[0].read_text(encoding="utf-8")
-    assert "infrastructure_count" in paper_text
+    paper_data = tomllib.loads(paper_text)
+    assert isinstance(paper_data.get("infrastructure_count"), int)
+    assert paper_data["infrastructure_count"] == len(paper_data["infrastructure"])
+    assert "infrastructure_count" not in paper_data["infrastructure"]
     assert report["artifacts"].get("papers_sbom")
 
 
@@ -1552,9 +1556,11 @@ def test_attribution_sync_honors_image_env_and_repairs_empty_sbom(tmp_path, monk
     assert seen["image"] == "rosettalean/verifier:abc123def456"
     assert isinstance(seen["sandbox"], FakeDockerSandbox)
     repaired_text = stale_sbom.read_text(encoding="utf-8")
-    assert 'backend = "lean-meta-docker"' in repaired_text
-    assert '"Nat.exists_infinite_primes" = true' in repaired_text
-    assert "infrastructure_count = 1" in repaired_text
+    repaired_data = tomllib.loads(repaired_text)
+    assert repaired_data["backend"] == "lean-meta-docker"
+    assert repaired_data["infrastructure_count"] == 1
+    assert repaired_data["infrastructure"] == {"Nat.exists_infinite_primes": True}
+    assert "infrastructure_count" not in repaired_data["infrastructure"]
 
 
 def test_attribution_sync_fails_closed_when_lean_backend_has_no_docker(tmp_path, monkeypatch):
@@ -1647,7 +1653,6 @@ def test_attribution_sync_all_flag_and_md_only_change(tmp_path):
 
 def test_write_trajectory_index_escapes_toml_strings(tmp_path, monkeypatch):
     import importlib
-    import tomllib
 
     if str(SCRIPTS) not in sys.path:
         sys.path.insert(0, str(SCRIPTS))
@@ -1676,3 +1681,90 @@ def test_write_trajectory_index_escapes_toml_strings(tmp_path, monkeypatch):
     parsed = tomllib.loads(index_path.read_text(encoding="utf-8"))
     assert parsed["generated_at"] == '2026-01-01"T00:00:00Z'
     assert parsed["trajectory"][0]["theorem_file"] == 'theorems/demo/a"b.lean'
+
+
+def test_write_trajectory_index_round_trip_no_double_escaping(tmp_path, monkeypatch):
+    import importlib
+
+    if str(SCRIPTS) not in sys.path:
+        sys.path.insert(0, str(SCRIPTS))
+    sync = importlib.import_module("attribution_sync")
+    root = tmp_path / "repo"
+    (root / "trajectories").mkdir(parents=True)
+    monkeypatch.setattr(sync, "ROOT", root)
+    monkeypatch.setattr(sync, "_verified_lean_files", lambda _m: [])
+    manifest = type("Manifest", (), {"theorems_root": "theorems", "trajectory_root": "trajectories"})()
+
+    raw_sha = 'sha256:abc\\def"ghi\njkl\rmno'
+    raw_dag = 'sha256:dag\\1"2\n3\r4'
+    raw_theorem = 'theorems/demo/a\\b"c.lean'
+    index_path = root / "trajectories" / "index.toml"
+    index_path.write_text(
+        "# RosettaLean trajectory index\n\n"
+        "# rosettalean:index:start\n"
+        f'generated_at = "{sync._toml_str("2026-01-01T00:00:00Z")}"\n\n'
+        "[[trajectory]]\n"
+        f'theorem_file = "{sync._toml_str(raw_theorem)}"\n'
+        'path = "trajectories/demo/a.jsonl"\n'
+        f'sha256 = "{sync._toml_str(raw_sha)}"\n'
+        f'dag_hash = "{sync._toml_str(raw_dag)}"\n'
+        'status = "verified"\n'
+        "# rosettalean:index:end\n",
+        encoding="utf-8",
+    )
+
+    sync._write_trajectory_index([], manifest, "2026-01-02T00:00:00Z")
+    pass1_text = index_path.read_text(encoding="utf-8")
+    pass1 = tomllib.loads(pass1_text)
+
+    sync._write_trajectory_index([], manifest, "2026-01-03T00:00:00Z")
+    pass2_text = index_path.read_text(encoding="utf-8")
+    pass2 = tomllib.loads(pass2_text)
+
+    assert pass1["trajectory"] == pass2["trajectory"]
+    entry = pass2["trajectory"][0]
+    assert entry["theorem_file"] == raw_theorem
+    assert entry["sha256"] == raw_sha
+    assert entry["dag_hash"] == raw_dag
+    # Ensure the serialized TOML records do not grow extra backslashes across passes.
+    assert pass1_text.split("[[trajectory]]", 1)[1] == pass2_text.split("[[trajectory]]", 1)[1]
+
+    # Line-level fallback still handles snippets that fail strict TOML parsing.
+    malformed = (
+        "broken = [unclosed\n"
+        "[[trajectory]]\n"
+        'theorem_file = "theorems/demo/fallback\\"x.lean"\n'
+        'status = "verified"\n'
+    )
+    fallback_records = sync._parse_index_records(malformed)
+    assert fallback_records == [{"theorem_file": 'theorems/demo/fallback"x.lean', "status": "verified"}]
+
+
+def test_sbom_repair_candidates_flags_nested_infrastructure_count(tmp_path, monkeypatch):
+    import importlib
+
+    if str(SCRIPTS) not in sys.path:
+        sys.path.insert(0, str(SCRIPTS))
+    sync = importlib.import_module("attribution_sync")
+    root = tmp_path / "repo"
+    sbom_dir = root / "papers" / "sbom"
+    sbom_dir.mkdir(parents=True)
+    monkeypatch.setattr(sync, "ROOT", root)
+    nested_path = "theorems/demo/nested.lean"
+    clean_path = "theorems/demo/clean.lean"
+    monkeypatch.setattr(sync, "_verified_lean_files", lambda _m: [nested_path, clean_path])
+    manifest = type("Manifest", (), {"theorems_root": "theorems"})()
+
+    # Legacy malformed SBOM: infrastructure_count placed after [infrastructure], even with backend="lean-meta-docker".
+    (sbom_dir / "demo__nested.toml").write_text(
+        'backend = "lean-meta-docker"\n\n[infrastructure]\n"Nat.zero" = true\ninfrastructure_count = 1\n',
+        encoding="utf-8",
+    )
+    # Properly scoped SBOM with top-level infrastructure_count = 1.
+    (sbom_dir / "demo__clean.toml").write_text(
+        'backend = "lean-meta-docker"\ninfrastructure_count = 1\n\n[infrastructure]\n"Nat.zero" = true\n',
+        encoding="utf-8",
+    )
+
+    candidates = sync._sbom_repair_candidates(manifest, already_synced=set())
+    assert candidates == [nested_path]
