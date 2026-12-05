@@ -374,6 +374,8 @@ def _claim(
         return _failure(report, f"cannot list open claimed issues: {exc}")
     active = 0
     for entry in open_issues:
+        if not entry.is_open:
+            continue
         report["checked"] = report.get("checked", 0) + 1
         try:
             entry_comments = list_comments(client, owner, name, entry.number)

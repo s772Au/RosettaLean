@@ -664,6 +664,10 @@ class DockerSandbox:
             for relative, content in probes.items():
                 target = repo / relative
                 target.write_text(content, encoding="utf-8")
+                try:
+                    os.chmod(target, 0o644)
+                except OSError:
+                    pass
                 written.append(target)
             try:
                 os.chmod(out_dir, 0o777)

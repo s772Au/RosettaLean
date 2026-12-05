@@ -451,18 +451,19 @@ class GitHubClient:
         )
 
     # -- issues ------------------------------------------------------------
-    def list_open_issues(
+    def list_issues(
         self,
         owner: str,
         repo: str,
         *,
+        state: str = "open",
         labels: list[str] | None = None,
         exclude_labels: list[str] | None = None,
         limit: int = 50,
     ) -> list[Issue]:
         raw = self._paginate(
             f"/repos/{owner}/{repo}/issues",
-            params={"state": "open", "labels": ",".join(labels) if labels else None},
+            params={"state": state, "labels": ",".join(labels) if labels else None},
             limit=max(limit * 2, 20),
         )
         issues: list[Issue] = []
@@ -488,6 +489,24 @@ class GitHubClient:
             if len(issues) >= limit:
                 break
         return issues
+
+    def list_open_issues(
+        self,
+        owner: str,
+        repo: str,
+        *,
+        labels: list[str] | None = None,
+        exclude_labels: list[str] | None = None,
+        limit: int = 50,
+    ) -> list[Issue]:
+        return self.list_issues(
+            owner,
+            repo,
+            state="open",
+            labels=labels,
+            exclude_labels=exclude_labels,
+            limit=limit,
+        )
 
     def get_issue(self, owner: str, repo: str, number: int) -> Issue:
         item = self._request("GET", f"/repos/{owner}/{repo}/issues/{number}")
@@ -550,6 +569,12 @@ class GitHubClient:
 
     def get_commit(self, owner: str, repo: str, sha: str) -> dict[str, Any]:
         return self._request("GET", f"/repos/{owner}/{repo}/commits/{sha}")
+
+    def list_commit_pulls(self, owner: str, repo: str, sha: str) -> list[dict[str, Any]]:
+        data = self._request("GET", f"/repos/{owner}/{repo}/commits/{sha}/pulls")
+        if not isinstance(data, list):
+            return []
+        return [item for item in data if isinstance(item, dict)]
 
 
 __all__ = [

@@ -171,6 +171,7 @@ runs:
         if [ -z "${BASE_SHA:-}" ] || [ -z "${HEAD_SHA:-}" ]; then
           echo "not a pull_request event; skipping diff-based stages"
           : > "$REPORT_DIR/change.diff"
+          : > "$REPORT_DIR/changed-files.txt"
           echo "is_pr=false" >> "$GITHUB_OUTPUT"
         else
           git diff --no-color --no-ext-diff --find-renames "$BASE_SHA..."$HEAD_SHA > "$REPORT_DIR/change.diff"
@@ -194,7 +195,7 @@ runs:
 
     - name: Resolve pinned toolchain and sandbox image tag
       id: sandbox_image
-      if: steps.validate.outputs.mode == 'verify'
+      if: steps.validate.outputs.mode == 'verify' || steps.validate.outputs.mode == 'attribution-sync'
       shell: bash
       env:
         IMAGE: ${{ inputs.image }}
@@ -206,7 +207,7 @@ runs:
 
     - name: Restore Lake cache
       id: lake-cache
-      if: steps.validate.outputs.mode == 'verify' && inputs.mathlib-cache == 'true'
+      if: (steps.validate.outputs.mode == 'verify' || steps.validate.outputs.mode == 'attribution-sync') && inputs.mathlib-cache == 'true'
       uses: actions/cache@v4
       with:
         path: |
@@ -217,7 +218,7 @@ runs:
           rosettalean-lake-${{ runner.os }}-
 
     - name: Install pinned Lean toolchain
-      if: steps.validate.outputs.mode == 'verify' && inputs.setup-toolchain == 'true' && steps.lake-cache.outputs.cache-hit != 'true'
+      if: (steps.validate.outputs.mode == 'verify' || steps.validate.outputs.mode == 'attribution-sync') && inputs.setup-toolchain == 'true' && steps.lake-cache.outputs.cache-hit != 'true'
       shell: bash
       run: |
         set -euo pipefail
@@ -245,7 +246,7 @@ runs:
         echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
 
     - name: Ensure cached elan is on PATH
-      if: steps.validate.outputs.mode == 'verify' && inputs.setup-toolchain == 'true' && steps.lake-cache.outputs.cache-hit == 'true'
+      if: (steps.validate.outputs.mode == 'verify' || steps.validate.outputs.mode == 'attribution-sync') && inputs.setup-toolchain == 'true' && steps.lake-cache.outputs.cache-hit == 'true'
       shell: bash
       run: |
         set -euo pipefail
@@ -257,7 +258,7 @@ runs:
         fi
 
     - name: Fetch Mathlib cache on miss
-      if: steps.validate.outputs.mode == 'verify' && inputs.mathlib-cache == 'true' && steps.lake-cache.outputs.cache-hit != 'true'
+      if: (steps.validate.outputs.mode == 'verify' || steps.validate.outputs.mode == 'attribution-sync') && inputs.mathlib-cache == 'true' && steps.lake-cache.outputs.cache-hit != 'true'
       shell: bash
       run: |
         set -euo pipefail
@@ -265,8 +266,34 @@ runs:
           lake exe cache get || echo "::warning::lake exe cache get failed; the sandbox will compile without cache"
         fi
 
+    - name: Warm project build cache on trusted branch
+      id: warm-build
+      if: >-
+        github.event_name != 'pull_request' &&
+        github.event_name != 'pull_request_target' &&
+        github.event_name != 'pull_request_review' &&
+        github.event_name != 'pull_request_review_comment' &&
+        steps.diff.outputs.is_pr != 'true' &&
+        inputs.mathlib-cache == 'true' &&
+        (steps.validate.outputs.mode == 'attribution-sync' ||
+         (steps.validate.outputs.mode == 'verify' && github.event_name == 'push' && steps.diff.outputs.is_pr == 'false'))
+      shell: bash
+      env:
+        EVENT_NAME: ${{ github.event_name }}
+        IS_PR: ${{ steps.diff.outputs.is_pr }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+      run: |
+        set -euo pipefail
+        if [ "${EVENT_NAME:-}" = "pull_request" ] || [ "${EVENT_NAME:-}" = "pull_request_target" ] || [ "${IS_PR:-}" = "true" ] || [ -n "${PR_NUMBER:-}" ]; then
+          echo "::error::refusing to run host lake build on a pull request"
+          exit 1
+        fi
+        if command -v lake >/dev/null 2>&1 && { [ -f lakefile.toml ] || [ -f lakefile.lean ]; }; then
+          lake build || echo "::warning::lake build failed on trusted branch; the sandbox will compile needed modules"
+        fi
+
     - name: Normalise Lake cache permissions for the sandbox user
-      if: steps.validate.outputs.mode == 'verify' && inputs.mathlib-cache == 'true'
+      if: (steps.validate.outputs.mode == 'verify' || steps.validate.outputs.mode == 'attribution-sync') && inputs.mathlib-cache == 'true'
       shell: bash
       run: |
         set -euo pipefail
@@ -277,7 +304,7 @@ runs:
         fi
 
     - name: Build verifier sandbox image
-      if: steps.validate.outputs.mode == 'verify' && steps.validate.outputs.sandbox == 'docker' && inputs.build-image == 'true'
+      if: (steps.validate.outputs.mode == 'verify' || steps.validate.outputs.mode == 'attribution-sync') && steps.validate.outputs.sandbox == 'docker' && inputs.build-image == 'true'
       shell: bash
       env:
         IMAGE: ${{ steps.sandbox_image.outputs.image }}
@@ -324,6 +351,8 @@ runs:
         REPORT_DIR: ${{ inputs.report-dir }}
         CONFIG: ${{ inputs.config }}
         BASE_SHA: ${{ inputs.base-sha }}
+        IS_PR: ${{ steps.diff.outputs.is_pr }}
+        PR_AUTHOR: ${{ github.event.pull_request.user.login }}
         IMAGE: ${{ steps.sandbox_image.outputs.image }}
         PR_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
         ISSUE_LABELS: ${{ toJSON(github.event.issue.labels.*.name) }}
@@ -348,6 +377,7 @@ runs:
         MODE: ${{ inputs.attribution-comment-mode }}
         PR_NUMBER: ${{ github.event.pull_request.number }}
         REPOSITORY: ${{ github.repository }}
+        GITHUB_API_URL: ${{ github.api_url }}
         ACTION_PATH: ${{ github.action_path }}
       run: |
         set -euo pipefail
@@ -359,6 +389,7 @@ runs:
       shell: bash
       env:
         REPORT_DIR: ${{ inputs.report-dir }}
+        IS_PR: ${{ steps.diff.outputs.is_pr }}
         ACTION_PATH: ${{ github.action_path }}
       run: |
         set -euo pipefail
@@ -408,6 +439,11 @@ runs:
         CONFIG: ${{ inputs.config }}
         WORKFLOW: ${{ github.event_name }}
         REPORT_DIR: ${{ inputs.report-dir }}
+        IMAGE: ${{ steps.sandbox_image.outputs.image }}
+        EXTRACTOR_BACKEND: ${{ inputs.extractor-backend }}
+        TOKEN: ${{ inputs.token }}
+        GITHUB_REPOSITORY: ${{ github.repository }}
+        GITHUB_API_URL: ${{ github.api_url }}
         ACTION_PATH: ${{ github.action_path }}
       run: |
         set -euo pipefail

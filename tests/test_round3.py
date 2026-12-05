@@ -518,3 +518,138 @@ def test_closing_cauchy_schwarz_passes_full_admission_with_md_edit(tmp_path, mon
     preflight = report.stage("preflight")
     assert preflight is not None
     assert not any(v.rule == "sorry" for v in preflight.violations)
+
+
+# --------------------------------------------------------------------------- #
+# Cross-module local project imports inside DockerSandbox entrypoint
+# --------------------------------------------------------------------------- #
+def test_entrypoint_discovers_transitive_local_imports_and_ignores_comments(tmp_path) -> None:
+    entrypoint = _entrypoint_module()
+    workdir = tmp_path / "repo"
+    (workdir / "theorems" / "seed").mkdir(parents=True)
+    (workdir / "lakefile.toml").write_text('name = "opm"\n', encoding="utf-8")
+    (workdir / "theorems" / "seed" / "base.lean").write_text(
+        "import Mathlib\n/- comment\nimport theorems.seed.fake\n-/\ntheorem b : True := trivial\n",
+        encoding="utf-8",
+    )
+    (workdir / "theorems" / "seed" / "mid.lean").write_text(
+        'import theorems.seed.base -- inline comment\n'
+        'def s : String := "import theorems.seed.string_fake"\n',
+        encoding="utf-8",
+    )
+    (workdir / "theorems" / "seed" / "top.lean").write_text(
+        "import RosettaLeanMeta\n"
+        "public import theorems.seed.mid\n"
+        "import theorems.seed.missing_external\n",
+        encoding="utf-8",
+    )
+    ordered = entrypoint._discover_local_imports(str(workdir), ["theorems/seed/top.lean"])
+    assert ordered == ["theorems.seed.base", "theorems.seed.mid"]
+
+
+def test_entrypoint_prepare_packages_writable_build_copies_ro_build(tmp_path, monkeypatch) -> None:
+    entrypoint = _entrypoint_module()
+    packages = tmp_path / "deps_packages"
+    packages.mkdir()
+    build = tmp_path / "deps_build"
+    (build / "lib" / "lean").mkdir(parents=True)
+    olean = build / "lib" / "lean" / "Foo.olean"
+    olean.write_bytes(b"olean-bytes")
+    olean.chmod(0o444)
+
+    monkeypatch.setattr(entrypoint, "PACKAGES_DIR", str(packages))
+    monkeypatch.setattr(entrypoint, "BUILD_DIR", str(build))
+
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    entrypoint._prepare_packages(str(workdir), need_writable_build=True)
+    copied = workdir / ".lake" / "build" / "lib" / "lean" / "Foo.olean"
+    assert copied.is_file() and not copied.is_symlink()
+    assert copied.read_bytes() == b"olean-bytes"
+    # Writable by the owner even though source was 0444.
+    copied.write_bytes(b"rebuilt")
+    assert olean.read_bytes() == b"olean-bytes"
+
+
+def test_entrypoint_find_symlink_rejects_lake_build_symlink(tmp_path, monkeypatch) -> None:
+    entrypoint = _entrypoint_module()
+    root = tmp_path / "src"
+    (root / ".lake" / "packages").mkdir(parents=True)
+    (root / ".lake" / "build").mkdir(parents=True)
+    build_path = str(root / ".lake" / "build").replace("\\", "/")
+
+    monkeypatch.setattr(entrypoint.os.path, "islink", lambda p: str(Path(p)).replace("\\", "/") == build_path)
+    assert entrypoint._find_symlink(str(root)) == ".lake/build"
+
+
+def test_entrypoint_builds_local_imports_before_compile_and_extract(tmp_path, monkeypatch) -> None:
+    entrypoint = _entrypoint_module()
+    src = tmp_path / "src"
+    (src / "theorems" / "seed").mkdir(parents=True)
+    (src / "lean-toolchain").write_text("leanprover/lean4:v4.36.0\n", encoding="utf-8")
+    (src / "lakefile.toml").write_text('name = "opm"\n', encoding="utf-8")
+    (src / "theorems" / "seed" / "helper.lean").write_text("theorem h : True := trivial\n", encoding="utf-8")
+    (src / "theorems" / "seed" / "target.lean").write_text(
+        "import theorems.seed.helper\ntheorem t : True := h\n", encoding="utf-8"
+    )
+    (src / "_probe.lean").write_text(
+        "import RosettaLeanMeta\nimport theorems.seed.helper\ntheorem t : True := h\n",
+        encoding="utf-8",
+    )
+
+    work_root = tmp_path / "work"
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    monkeypatch.setattr(entrypoint, "SRC_DIR", str(src))
+    monkeypatch.setattr(entrypoint, "WORKDIR", str(work_root / "repo"))
+    monkeypatch.setattr(entrypoint, "OUT_DIR", str(out_dir))
+    monkeypatch.setattr(entrypoint, "PACKAGES_DIR", str(tmp_path / "no_pkgs"))
+    monkeypatch.setattr(entrypoint, "BUILD_DIR", str(tmp_path / "no_build"))
+    monkeypatch.setattr(entrypoint, "_installed_version", lambda: "4.36.0")
+    monkeypatch.setattr(entrypoint, "_toolchain_bin_dir", lambda: None)
+
+    calls: list[list[str]] = []
+
+    def fake_run_lake(workdir, argv, env, timeout):
+        calls.append(list(argv))
+        if argv[:2] == ["lake", "build"]:
+            return {"exit_code": 0, "stdout": "", "stderr": "", "duration_s": 0.01}
+        if "RosettaLeanAxiomCheck" in argv[-1]:
+            return {"exit_code": 0, "stdout": "'t' does not depend on any axioms\n", "stderr": "", "duration_s": 0.01}
+        (out_dir / "dag_1.json").write_text("{}", encoding="utf-8")
+        return {"exit_code": 0, "stdout": "", "stderr": "", "duration_s": 0.01}
+
+    monkeypatch.setattr(entrypoint, "_run_lake", fake_run_lake)
+
+    # 1. Compile mode runs `lake build theorems.seed.helper` before `lake env lean`.
+    monkeypatch.setenv("ROSETTALEAN_MODE", "compile")
+    monkeypatch.setenv("ROSETTALEAN_AXIOM_TARGETS", json.dumps({"theorems/seed/target.lean": ["t"]}))
+    assert entrypoint.main(["entrypoint", "theorems/seed/target.lean"]) == 0
+    assert calls[0] == ["lake", "build", "theorems.seed.helper"]
+    assert calls[1] == ["lake", "env", "lean", "theorems/seed/target.lean"]
+    assert calls[2][:3] == ["lake", "env", "lean"] and "RosettaLeanAxiomCheck" in calls[2][3]
+
+    # 2. Extract mode also builds `theorems.seed.helper` before running the probe.
+    calls.clear()
+    monkeypatch.setenv("ROSETTALEAN_MODE", "extract")
+    monkeypatch.setenv("ROSETTALEAN_PROBES", json.dumps(["_probe.lean"]))
+    monkeypatch.delenv("ROSETTALEAN_AXIOM_TARGETS", raising=False)
+    assert entrypoint.main(["entrypoint"]) == 0
+    assert calls[0] == ["lake", "build", "theorems.seed.helper"]
+    assert calls[1] == ["lake", "env", "lean", "_probe.lean"]
+
+    # 3. Compile mode fails closed if an imported module emits a sorry warning.
+    def fake_run_lake_sorry(workdir, argv, env, timeout):
+        if argv[:2] == ["lake", "build"]:
+            return {
+                "exit_code": 0,
+                "stdout": "warning: theorems/seed/helper.lean:1:0: declaration uses `sorry`\n",
+                "stderr": "",
+                "duration_s": 0.01,
+            }
+        return {"exit_code": 0, "stdout": "", "stderr": "", "duration_s": 0.01}
+
+    monkeypatch.setattr(entrypoint, "_run_lake", fake_run_lake_sorry)
+    monkeypatch.setenv("ROSETTALEAN_MODE", "compile")
+    monkeypatch.setenv("ROSETTALEAN_AXIOM_TARGETS", json.dumps({"theorems/seed/target.lean": ["t"]}))
+    assert entrypoint.main(["entrypoint", "theorems/seed/target.lean"]) == 1

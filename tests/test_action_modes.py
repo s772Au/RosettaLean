@@ -49,6 +49,8 @@ class MockGitHubState:
         self.login = login
         self.issues = {}
         self.comments = {}
+        self.commit_pulls = {}
+        self.forbid_label_writes = False
         self.next_comment_id = 1
         self.requests = []
         self.auth_failures = 0
@@ -157,6 +159,9 @@ class _MockHandler(BaseHTTPRequestHandler):
             else:
                 self._json(405, {"message": "method not allowed"})
             return
+        if rest[0] == "commits" and len(rest) >= 3 and rest[2] == "pulls" and method == "GET":
+            self._json(200, self.state.commit_pulls.get(rest[1], []))
+            return
         if rest[0] != "issues":
             self._json(404, {"message": "not found"})
             return
@@ -179,6 +184,17 @@ class _MockHandler(BaseHTTPRequestHandler):
                 items.append(issue)
             items.sort(key=lambda item: item["number"])
             self._json(200, items)
+            return
+        if rest[0] == "comments" and len(rest) >= 2 and method == "PATCH":
+            comment_id = int(rest[1])
+            payload = self._read_body()
+            for comments in self.state.comments.values():
+                for comment in comments:
+                    if comment["id"] == comment_id:
+                        comment["body"] = str(payload.get("body", comment["body"]))
+                        self._json(200, comment)
+                        return
+            self._json(404, {"message": "comment not found"})
             return
         number = int(rest[0])
         issue = self.state.issues.get(number)
@@ -204,6 +220,9 @@ class _MockHandler(BaseHTTPRequestHandler):
             self._json(405, {"message": "method not allowed"})
             return
         if action == "labels":
+            if method in ("POST", "DELETE") and self.state.forbid_label_writes:
+                self._json(403, {"message": "Resource not accessible by integration"})
+                return
             if method == "POST":
                 payload = self._read_body()
                 for label in payload.get("labels", []) or []:
@@ -1244,3 +1263,360 @@ def test_attribution_reads_linked_issue_rsi_label(tmp_path):
     assert report["rsi"]["details"]["scope"]["in_scope"] is True
     rules = {violation["rule"] for violation in report["rsi"]["violations"]}
     assert "cross_branch_bridge" in rules
+
+
+def test_claim_gc_cleans_closed_issues_carrying_claimed_and_status_open(simple_repo):
+    repo, report_dir = simple_repo
+    with MockGitHub() as gh:
+        # Open issue keeps active lease; closed issues have stale claimed/status:open stripped.
+        _seed_lease(gh, 51, "alice", 3600)
+        gh.add_issue(52, state="closed", labels=["status:open", "claimed"])
+        gh.add_comment(52, "/claimed-by @alice until " + _iso(3600), author="github-actions[bot]")
+        gh.add_issue(53, state="closed", labels=["status:open"])
+        env = _env(
+            repo,
+            report_dir,
+            GITHUB_TOKEN="test-token",
+            GITHUB_REPOSITORY="OpenPolymath/openpolymath",
+            GITHUB_API_URL=gh.api_url,
+        )
+        proc = _run("claim_gc.py", env, cwd=repo)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert "claimed" in gh.labels(51)
+        assert gh.labels(52) == set()
+        assert gh.labels(53) == set()
+        report = _read_json(report_dir / "claim-gc.json")
+        assert report["ok"] is True
+        assert report["closed_cleaned"] == 2
+        assert report["checked"] == 2
+        assert report["kept"] == 1
+        # Closed issue cleanup must not spam /release comments.
+        assert len(gh.comments(52)) == 1
+
+
+def test_claim_ignores_closed_issues_in_max_active_claims(simple_repo):
+    repo, report_dir = simple_repo
+    with MockGitHub() as gh:
+        # 3 closed issues still carrying 'claimed' must not block an open /claim.
+        for number in (61, 62, 63):
+            gh.add_issue(number, state="closed", labels=["status:open", "claimed"])
+            gh.add_comment(number, "/claimed-by @alice until " + _iso(3600), author="github-actions[bot]")
+        gh.add_issue(64, labels=["status:open"])
+        env = _env(
+            repo,
+            report_dir,
+            GITHUB_TOKEN="test-token",
+            GITHUB_REPOSITORY="OpenPolymath/openpolymath",
+            GITHUB_API_URL=gh.api_url,
+            ISSUE_NUMBER="64",
+            COMMENT_BODY="/claim worker-alice",
+            COMMENT_AUTHOR="alice",
+        )
+        proc = _run("claim.py", env, cwd=repo)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        report = _read_json(report_dir / "claim.json")
+        assert report["outcome"] == "granted"
+        assert report["active_leases"] == 0
+
+
+def test_attribution_sync_reconciles_closed_issue_labels_from_commit_and_pr_body(tmp_path):
+    root = write_repo(
+        tmp_path / "repo",
+        {
+            LEAN_PATH: LEAN_MODULE_PROVED,
+            DOC_PATH: _verified_doc(),
+            "lakefile.toml": 'name = "openpolymath"\n',
+        },
+        manifest=manifest_text(),
+    )
+    init_git_repo(root)
+    base = commit_all(root, "base", name="Ada Lovelace", email="ada@example.com")
+    head_lean = LEAN_MODULE_PROVED.replace(
+        "  obtain \u27e8p, hpn, hp\u27e9 := Nat.exists_infinite_primes n\n  exact \u27e8p, hpn, hp\u27e9",
+        "  rcases Nat.exists_infinite_primes n with \u27e8p, hpn, hp\u27e9\n  refine \u27e8p, hpn, hp\u27e9",
+    )
+    (root / LEAN_PATH).write_text(head_lean, encoding="utf-8")
+    # Merge commit message only closes #2; PR #10 body (fetched via API) closes #3.
+    head = commit_all(root, "Merge PR #10 (Closes #2)", name="Bob Stone", email="bob@example.com")
+    report_dir = tmp_path / "reports"
+    report_dir.mkdir()
+
+    with MockGitHub() as gh:
+        gh.add_issue(
+            2,
+            state="closed",
+            labels=["status:open", "claimed"],
+            body=f"<!-- rosettalean:meta\nlean_file: {LEAN_PATH}\n-->",
+        )
+        gh.add_issue(3, state="closed", labels=["status:open", "claimed"])
+        gh.add_issue(4, state="open", labels=["status:open", "claimed"])
+        gh.state.commit_pulls[head] = [{"number": 10, "title": "Close #3", "body": "Fixes #3 and Closes #4"}]
+        env = _env(
+            root,
+            report_dir,
+            BASE_SHA=base,
+            HEAD_SHA=head,
+            EXTRACTOR_BACKEND="source",
+            WORKFLOW="push",
+            TOKEN="test-token",
+            GITHUB_REPOSITORY="OpenPolymath/openpolymath",
+            GITHUB_API_URL=gh.api_url,
+        )
+        proc = _run("attribution_sync.py", env, cwd=root)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert gh.labels(2) == {"status:verified"}
+        assert gh.labels(3) == {"status:verified"}
+        # Still-open issue #4 must NOT be touched.
+        assert gh.labels(4) == {"status:open", "claimed"}
+        report = _read_json(report_dir / "attribution-sync.json")
+        assert report["ok"] is True
+        assert {item["issue"] for item in report["closed_issues"]} == {2, 3}
+
+
+def test_attribution_sync_degrades_gracefully_without_issues_write(tmp_path):
+    root = write_repo(
+        tmp_path / "repo",
+        {
+            LEAN_PATH: LEAN_MODULE_PROVED,
+            DOC_PATH: _verified_doc(),
+            "lakefile.toml": 'name = "openpolymath"\n',
+        },
+        manifest=manifest_text(),
+    )
+    init_git_repo(root)
+    base = commit_all(root, "base", name="Ada Lovelace", email="ada@example.com")
+    head_lean = LEAN_MODULE_PROVED.replace(
+        "  obtain \u27e8p, hpn, hp\u27e9 := Nat.exists_infinite_primes n\n  exact \u27e8p, hpn, hp\u27e9",
+        "  rcases Nat.exists_infinite_primes n with \u27e8p, hpn, hp\u27e9\n  refine \u27e8p, hpn, hp\u27e9",
+    )
+    (root / LEAN_PATH).write_text(head_lean, encoding="utf-8")
+    head = commit_all(root, "Close verified theorem (Closes #2)", name="Bob Stone", email="bob@example.com")
+    report_dir = tmp_path / "reports"
+    report_dir.mkdir()
+
+    with MockGitHub() as gh:
+        gh.state.forbid_label_writes = True
+        gh.add_issue(2, state="closed", labels=["status:open", "claimed"])
+        env = _env(
+            root,
+            report_dir,
+            BASE_SHA=base,
+            HEAD_SHA=head,
+            EXTRACTOR_BACKEND="source",
+            WORKFLOW="push",
+            TOKEN="test-token",
+            GITHUB_REPOSITORY="OpenPolymath/openpolymath",
+            GITHUB_API_URL=gh.api_url,
+        )
+        proc = _run("attribution_sync.py", env, cwd=root)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        report = _read_json(report_dir / "attribution-sync.json")
+        assert report["ok"] is True
+        assert report["synced"] == 1
+        assert any("issues:write" in w for w in report["warnings"])
+
+
+def test_attribution_sync_honors_image_env_and_repairs_empty_sbom(tmp_path, monkeypatch):
+    import importlib
+
+    sync = importlib.import_module("attribution_sync") if "attribution_sync" in sys.modules else None
+    if sync is None:
+        if str(SCRIPTS) not in sys.path:
+            sys.path.insert(0, str(SCRIPTS))
+        sync = importlib.import_module("attribution_sync")
+    import rosettalean_meta.driver as meta_driver
+    import rosettalean_verifier.sandbox as sandbox_mod
+
+    root = write_repo(
+        tmp_path / "repo",
+        {
+            LEAN_PATH: LEAN_MODULE_PROVED,
+            DOC_PATH: _verified_doc(),
+            "lakefile.toml": 'name = "openpolymath"\n',
+        },
+        manifest=manifest_text(),
+    )
+    (root / "papers" / "sbom").mkdir(parents=True)
+    # Simulate an earlier fallback SBOM written with infrastructure_count = 0.
+    stale_sbom = root / "papers" / "sbom" / "number_theory__primes.toml"
+    stale_sbom.write_text(
+        '# Generated by the RosettaLean attribution-sync workflow.\n'
+        'generated_at = "2026-12-04T00:00:00Z"\n'
+        f'theorem_file = "{LEAN_PATH}"\n'
+        'dag_hash = "sha256:stale"\n'
+        'joint_attribution = "The OpenPolymath Collaboration"\n\n'
+        '[infrastructure]\n\n'
+        'infrastructure_count = 0\n',
+        encoding="utf-8",
+    )
+    init_git_repo(root)
+    base = commit_all(root, "base", name="Ada Lovelace", email="ada@example.com")
+    # Second commit touches unrelated README so primes.lean is NOT in changed_lean.
+    (root / "README.md").write_text("docs update\n", encoding="utf-8")
+    head = commit_all(root, "docs", name="Bob Stone", email="bob@example.com")
+    report_dir = tmp_path / "reports"
+    report_dir.mkdir()
+
+    seen: dict[str, object] = {}
+
+    class FakeDockerSandbox:
+        def __init__(self, config):
+            seen["image"] = config.image
+
+        def available(self) -> bool:
+            return True
+
+    def fake_extract_artifacts(**kwargs):
+        seen["sandbox"] = kwargs.get("sandbox")
+        dag = {
+            "schema_version": "1.0",
+            "target": {"name": "OpenPolymath.NumberTheory.exists_prime_gt", "kind": "theorem"},
+            "nodes": [
+                {
+                    "id": "OpenPolymath.NumberTheory.exists_prime_gt",
+                    "short": "exists_prime_gt",
+                    "kind": "theorem",
+                    "layer": "project",
+                    "module": LEAN_PATH,
+                    "statement_size": 10,
+                    "proof_size": 10,
+                    "fanout": 1,
+                    "is_root": True,
+                    "depends_on": ["Nat.exists_infinite_primes"],
+                },
+                {
+                    "id": "Nat.exists_infinite_primes",
+                    "short": "exists_infinite_primes",
+                    "kind": "theorem",
+                    "layer": "infrastructure",
+                    "module": "Mathlib.Data.Nat.Prime.Infinite",
+                    "statement_size": 10,
+                    "proof_size": 10,
+                    "fanout": 0,
+                    "is_root": False,
+                    "depends_on": [],
+                },
+            ],
+            "edges": [{"from": "OpenPolymath.NumberTheory.exists_prime_gt", "to": "Nat.exists_infinite_primes", "kind": "value"}],
+            "roots": ["OpenPolymath.NumberTheory.exists_prime_gt"],
+            "sbom": {
+                "infrastructure": ["Nat.exists_infinite_primes"],
+                "project": ["OpenPolymath.NumberTheory.exists_prime_gt"],
+            },
+            "metrics": {"node_count": 2, "edge_count": 1, "infrastructure_count": 1, "project_count": 1, "max_depth": 1},
+            "generator": {"backend": "lean-meta-docker", "version": "0.1.0"},
+            "generated_at": "2026-12-04T00:00:00Z",
+        }
+        return meta_driver.ExtractionResult(dag=dag, proof_tree=None, backend="lean-meta-docker")
+
+    monkeypatch.setattr(sandbox_mod, "DockerSandbox", FakeDockerSandbox)
+    monkeypatch.setattr(sync, "extract_artifacts", fake_extract_artifacts)
+    monkeypatch.setattr(sync, "ROOT", root)
+    import common as common_mod
+
+    monkeypatch.setattr(common_mod, "ROOT", root)
+    monkeypatch.setattr(common_mod, "REPORT_DIR", report_dir)
+    monkeypatch.setenv("GITHUB_WORKSPACE", str(root))
+    monkeypatch.setenv("REPORT_DIR", str(report_dir))
+    monkeypatch.setenv("CONFIG", "rosettalean.toml")
+    monkeypatch.setenv("BASE_SHA", base)
+    monkeypatch.setenv("HEAD_SHA", head)
+    monkeypatch.setenv("EXTRACTOR_BACKEND", "auto")
+    monkeypatch.setenv("IMAGE", "rosettalean/verifier:abc123def456")
+
+    rc = sync.main([])
+    assert rc == 0
+    assert seen["image"] == "rosettalean/verifier:abc123def456"
+    assert isinstance(seen["sandbox"], FakeDockerSandbox)
+    repaired_text = stale_sbom.read_text(encoding="utf-8")
+    assert 'backend = "lean-meta-docker"' in repaired_text
+    assert '"Nat.exists_infinite_primes" = true' in repaired_text
+    assert "infrastructure_count = 1" in repaired_text
+
+
+def test_attribution_sync_fails_closed_when_lean_backend_has_no_docker(tmp_path, monkeypatch):
+    root = write_repo(
+        tmp_path / "repo",
+        {
+            LEAN_PATH: LEAN_MODULE_PROVED,
+            DOC_PATH: _verified_doc(),
+            "lakefile.toml": 'name = "openpolymath"\n',
+        },
+        manifest=manifest_text(),
+    )
+    init_git_repo(root)
+    base = commit_all(root, "base")
+    report_dir = tmp_path / "reports"
+    report_dir.mkdir()
+    env = _env(
+        root,
+        report_dir,
+        BASE_SHA=base,
+        HEAD_SHA="HEAD",
+        EXTRACTOR_BACKEND="lean",
+        PATH="",
+    )
+    # Remove docker from PATH so DockerSandbox.available() is False.
+    proc = _run("attribution_sync.py", env, cwd=root)
+    assert proc.returncode == 1
+    report = _read_json(report_dir / "attribution-sync.json")
+    assert report["ok"] is False
+    assert any("Docker sandbox" in err for err in report["errors"])
+
+
+def test_attribution_sync_all_flag_and_md_only_change(tmp_path):
+    root = write_repo(
+        tmp_path / "repo",
+        {
+            LEAN_PATH: LEAN_MODULE_PROVED,
+            DOC_PATH: _verified_doc(),
+            "lakefile.toml": 'name = "openpolymath"\n',
+        },
+        manifest=manifest_text(),
+    )
+    (root / "papers" / "sbom").mkdir(parents=True)
+    init_git_repo(root)
+    base = commit_all(root, "base", name="Ada Lovelace", email="ada@example.com")
+    # Modify ONLY the .md file in the second commit (no .lean edit).
+    (root / DOC_PATH).write_text(_verified_doc(joint="Old Joint"), encoding="utf-8")
+    head = commit_all(root, "update md", name="Bob Stone", email="bob@example.com")
+    report_dir = tmp_path / "reports"
+    report_dir.mkdir()
+    env = _env(
+        root,
+        report_dir,
+        BASE_SHA=base,
+        HEAD_SHA=head,
+        EXTRACTOR_BACKEND="source",
+        WORKFLOW="push",
+    )
+    proc = _run("attribution_sync.py", env, cwd=root)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    report = _read_json(report_dir / "attribution-sync.json")
+    assert report["synced"] == 1
+    assert report["changed_paths"] == [LEAN_PATH]
+
+    # Now make an unrelated commit and test --all flag.
+    (root / "README.md").write_text("hi\n", encoding="utf-8")
+    head2 = commit_all(root, "readme")
+    proc_all = subprocess.run(
+        [sys.executable, str(SCRIPTS / "attribution_sync.py"), "--all"],
+        cwd=str(root),
+        env=_env(
+            root,
+            report_dir,
+            BASE_SHA=head,
+            HEAD_SHA=head2,
+            EXTRACTOR_BACKEND="source",
+            WORKFLOW="workflow_dispatch",
+        ),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=SCRIPT_TIMEOUT,
+    )
+    assert proc_all.returncode == 0, proc_all.stdout + proc_all.stderr
+    report_all = _read_json(report_dir / "attribution-sync.json")
+    assert report_all["synced"] == 1
+    assert report_all["changed_paths"] == [LEAN_PATH]

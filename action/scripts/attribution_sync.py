@@ -23,9 +23,12 @@ the diff is the audit trail.
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import os
+import re
 import sys
+import tomllib
 import traceback
 from datetime import datetime, timezone
 from pathlib import Path
@@ -36,7 +39,7 @@ from rosettalean_meta.dag import canonical_dag_hash, merge_dags
 from rosettalean_meta.driver import extract_artifacts
 from rosettalean_meta.scoring import AttributionConfig, score_dag
 from rosettalean_verifier.diff import parse_diff
-from rosettalean_verifier.frontmatter import parse_frontmatter_text, render_document
+from rosettalean_verifier.frontmatter import parse_frontmatter_text, parse_yaml, render_document
 from rosettalean_verifier.pairs import discover_pairs
 from rosettalean_verifier.signature import parse_declarations
 
@@ -79,9 +82,11 @@ def _diff_range() -> tuple[str, str]:
     return "", head
 
 
-def _changed_lean_paths(manifest: Any) -> tuple[list[str], str, str]:
+def _changed_lean_paths(manifest: Any, *, sync_all: bool = False) -> tuple[list[str], str, str]:
     listed = changed_files()
     base, head = _diff_range()
+    if sync_all:
+        return _verified_lean_files(manifest), base, head
     candidates: list[str] = []
     if listed:
         candidates = listed
@@ -95,15 +100,19 @@ def _changed_lean_paths(manifest: Any) -> tuple[list[str], str, str]:
         tracked = run_git(["ls-files", "*.lean"])
         if tracked.returncode == 0:
             candidates = [line.strip() for line in tracked.stdout.splitlines() if line.strip()]
-    normalized = sorted(
-        {
-            path.replace("\\", "/")
-            for path in candidates
-            if path.replace("\\", "/").endswith(".lean")
-            and path.replace("\\", "/").startswith(manifest.theorems_root + "/")
-        }
-    )
-    return normalized, base, head
+    prefix = manifest.theorems_root + "/"
+    resolved: set[str] = set()
+    for path in candidates:
+        norm = path.replace("\\", "/")
+        if not norm.startswith(prefix):
+            continue
+        if norm.endswith(".lean"):
+            resolved.add(norm)
+        elif norm.endswith(".md"):
+            sibling = norm[: -len(".md")] + ".lean"
+            if (ROOT / sibling).is_file():
+                resolved.add(sibling)
+    return sorted(resolved), base, head
 
 
 def _added_lines(lean_path: str, base: str, head: str) -> set[int]:
@@ -178,6 +187,40 @@ def _ordered_frontmatter(
     return render_document(ordered, body)
 
 
+def _extract_pair_dag(
+    lean_path: str,
+    lean_source: str,
+    mapping: dict[str, Any],
+    manifest: Any,
+    base: str,
+    head: str,
+    backend: str,
+    sandbox: Any | None = None,
+) -> tuple[list[str], dict[str, Any], list[str], list[str]]:
+    added = _added_lines(lean_path, base, head)
+    roots = _root_declarations(lean_path, lean_source, mapping, added)
+    if not roots:
+        return [], {}, [], []
+    dags: list[dict[str, Any]] = []
+    backends: list[str] = []
+    warnings: list[str] = []
+    for root in roots:
+        extraction = extract_artifacts(
+            root=ROOT,
+            lean_file=lean_path,
+            lean_name=root,
+            backend=backend,
+            theorems_root=manifest.theorems_root,
+            toolchain=manifest.toolchain,
+            sandbox=sandbox,
+        )
+        dags.append(extraction.dag)
+        backends.append(extraction.backend)
+        warnings.extend(extraction.warnings)
+    dag = dags[0] if len(dags) == 1 else merge_dags(dags)
+    return roots, dag, backends, warnings
+
+
 def _sync_pair(
     lean_path: str,
     manifest: Any,
@@ -228,29 +271,14 @@ def _sync_pair(
         entry["warnings"].append(f"{lean_path} is not present at HEAD (deleted); skipped")
         return entry, None
     lean_source = lean_file.read_text(encoding="utf-8")
-    added = _added_lines(lean_path, base, head)
-    roots = _root_declarations(lean_path, lean_source, parsed.mapping, added)
+    roots, dag, backends, extract_warnings = _extract_pair_dag(
+        lean_path, lean_source, parsed.mapping, manifest, base, head, backend, sandbox
+    )
+    entry["warnings"].extend(extract_warnings)
     if not roots:
         entry["errors"].append(f"no target declaration found in {lean_path}")
         return entry, None
     entry["roots"] = roots
-
-    dags: list[dict[str, Any]] = []
-    backends: list[str] = []
-    for root in roots:
-        extraction = extract_artifacts(
-            root=ROOT,
-            lean_file=lean_path,
-            lean_name=root,
-            backend=backend,
-            theorems_root=manifest.theorems_root,
-            toolchain=manifest.toolchain,
-            sandbox=sandbox,
-        )
-        dags.append(extraction.dag)
-        backends.append(extraction.backend)
-        entry["warnings"].extend(extraction.warnings)
-    dag = dags[0] if len(dags) == 1 else merge_dags(dags)
     entry["backend"] = ", ".join(sorted(set(backends)))
     entry["dag_hash"] = canonical_dag_hash(dag)
 
@@ -511,6 +539,10 @@ def _write_trajectory_index(processed: list[dict[str, Any]], manifest: Any, now:
     return index_path
 
 
+def _toml_str(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
 def _write_papers_sbom(processed: list[dict[str, Any]], manifest: Any, now: str) -> Path | None:
     papers = ROOT / "papers" / "sbom"
     if not papers.is_dir():
@@ -521,23 +553,264 @@ def _write_papers_sbom(processed: list[dict[str, Any]], manifest: Any, now: str)
         stem = Path(lean_path).stem
         domain = Path(lean_path).parent.name
         dag = item.get("dag") or {}
+        dag_backend = str((dag.get("generator") or {}).get("backend") or "")
         infrastructure = [str(name) for name in (dag.get("sbom", {}) or {}).get("infrastructure", [])]
         target = papers / f"{domain}__{stem}.toml"
         lines = [
             "# Generated by the RosettaLean attribution-sync workflow.",
-            f'generated_at = "{now}"',
-            f'theorem_file = "{lean_path}"',
-            f'dag_hash = "{canonical_dag_hash(dag) if dag else ""}"',
-            f'joint_attribution = "{manifest.joint_attribution}"',
+            f'generated_at = "{_toml_str(now)}"',
+            f'theorem_file = "{_toml_str(lean_path)}"',
+            f'dag_hash = "{_toml_str(canonical_dag_hash(dag) if dag else "")}"',
+            f'backend = "{_toml_str(dag_backend)}"',
+            f'joint_attribution = "{_toml_str(manifest.joint_attribution)}"',
             "",
             "[infrastructure]",
         ]
         for name in infrastructure:
-            lines.append(f'"{name}" = true')
+            lines.append(f'"{_toml_str(name)}" = true')
         lines += ["", f"infrastructure_count = {len(infrastructure)}", ""]
         target.write_text("\n".join(lines), encoding="utf-8")
         written += 1
     return papers if written else None
+
+
+def _sbom_repair_candidates(
+    manifest: Any,
+    already_synced: set[str],
+    *,
+    include_missing: bool = False,
+) -> list[str]:
+    papers = ROOT / "papers" / "sbom"
+    if not papers.is_dir():
+        return []
+    candidates: list[str] = []
+    for lean_path in _verified_lean_files(manifest):
+        if lean_path in already_synced:
+            continue
+        stem = Path(lean_path).stem
+        domain = Path(lean_path).parent.name
+        target = papers / f"{domain}__{stem}.toml"
+        if not target.is_file():
+            if include_missing:
+                candidates.append(lean_path)
+            continue
+        try:
+            data = tomllib.loads(target.read_text(encoding="utf-8"))
+        except (OSError, tomllib.TOMLDecodeError):
+            candidates.append(lean_path)
+            continue
+        try:
+            count = int(data.get("infrastructure_count") or 0)
+        except (TypeError, ValueError):
+            count = 0
+        recorded_backend = str(data.get("backend") or "").strip()
+        if count == 0 and recorded_backend != "lean-meta-docker":
+            candidates.append(lean_path)
+    return candidates
+
+
+def _repair_sboms(
+    candidates: list[str],
+    manifest: Any,
+    base: str,
+    head: str,
+    backend: str,
+    sandbox: Any | None,
+    report: dict[str, Any],
+) -> list[dict[str, Any]]:
+    repaired: list[dict[str, Any]] = []
+    for lean_path in candidates:
+        doc_path = lean_path[: -len(".lean")] + ".md"
+        lean_file = ROOT / lean_path
+        doc_file = ROOT / doc_path
+        if not lean_file.is_file() or not doc_file.is_file():
+            continue
+        parsed = parse_frontmatter_text(doc_file.read_text(encoding="utf-8"))
+        if not parsed.ok or parsed.mapping.get("status") != "verified":
+            continue
+        try:
+            roots, dag, backends, extract_warnings = _extract_pair_dag(
+                lean_path,
+                lean_file.read_text(encoding="utf-8"),
+                parsed.mapping,
+                manifest,
+                base,
+                head,
+                backend,
+                sandbox,
+            )
+            report["warnings"].extend(extract_warnings)
+            if roots and dag:
+                repaired.append({"lean_file": lean_path, "dag": dag, "backend": ", ".join(sorted(set(backends)))})
+        except Exception as exc:  # noqa: BLE001 - SBOM repair must not abort sync
+            report["warnings"].append(f"SBOM repair failed for {lean_path}: {exc}")
+    return repaired
+
+
+CLOSING_ISSUE_RE = re.compile(
+    r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s*(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+))?#(\d+)\b"
+)
+META_START = "<!-- rosettalean:meta"
+META_END = "-->"
+
+
+def _extract_closing_issues(text: str, repository: str = "") -> list[int]:
+    numbers: list[int] = []
+    repo_cf = repository.strip().casefold()
+    for match in CLOSING_ISSUE_RE.finditer(text or ""):
+        qualified_repo = (match.group(1) or "").strip()
+        if qualified_repo and repo_cf and qualified_repo.casefold() != repo_cf:
+            continue
+        if qualified_repo and not repo_cf:
+            continue
+        number = int(match.group(2))
+        if number > 0 and number not in numbers:
+            numbers.append(number)
+    return numbers
+
+
+def _commits_in_range(base: str, head: str) -> list[tuple[str, str]]:
+    args = ["log", "--format=%H%x1f%B%x1e"]
+    if base:
+        args.append(f"{base}..{head}")
+    else:
+        args.extend(["-n", "1", head])
+    process = run_git(args)
+    if process.returncode != 0 and base:
+        process = run_git(["log", "-n", "1", "--format=%H%x1f%B%x1e", head])
+    if process.returncode != 0:
+        return []
+    commits: list[tuple[str, str]] = []
+    for record in process.stdout.split("\x1e"):
+        if not record.strip():
+            continue
+        sha, _, message = record.partition("\x1f")
+        sha = sha.strip()
+        if sha:
+            commits.append((sha, message))
+    return commits
+
+
+def _issue_lean_file(body: str) -> str | None:
+    if META_START not in (body or ""):
+        return None
+    after = body.split(META_START, 1)[1]
+    if META_END not in after:
+        return None
+    block = after.split(META_END, 1)[0]
+    try:
+        parsed = parse_yaml(block)
+    except Exception:  # noqa: BLE001
+        return None
+    if isinstance(parsed, dict) and isinstance(parsed.get("lean_file"), str):
+        norm = parsed["lean_file"].replace("\\", "/").strip("/")
+        return norm or None
+    return None
+
+
+def _reconcile_closed_issues(
+    report: dict[str, Any],
+    manifest: Any,
+    base: str,
+    head: str,
+    verified_synced: set[str],
+) -> None:
+    if not verified_synced:
+        return
+    token = (os.environ.get("TOKEN") or os.environ.get("GITHUB_TOKEN") or "").strip()
+    repository = (os.environ.get("GITHUB_REPOSITORY") or os.environ.get("REPOSITORY") or "").strip()
+    api = (os.environ.get("GITHUB_API_URL") or os.environ.get("GITHUB_API") or "https://api.github.com").strip() or "https://api.github.com"
+
+    commits = _commits_in_range(base, head)
+    candidates: list[int] = []
+    for _sha, message in commits:
+        for num in _extract_closing_issues(message, repository):
+            if num not in candidates:
+                candidates.append(num)
+
+    client = None
+    owner = name = ""
+    if token and "/" in repository:
+        owner, _, name = repository.partition("/")
+        try:
+            from rosettalean_worker.config import GitHubConfig
+            from rosettalean_worker.github import GitHubClient, GitHubError
+
+            client = GitHubClient(GitHubConfig(token=token, api=api), retries=1)
+        except Exception as exc:  # noqa: BLE001
+            report["warnings"].append(f"GitHub client unavailable for issue label reconciliation: {exc}")
+            client = None
+        if client is not None:
+            for sha, _msg in commits[:20]:
+                try:
+                    pulls = client.list_commit_pulls(owner, name, sha)
+                except GitHubError:
+                    continue
+                for pr in pulls:
+                    text = f"{pr.get('title') or ''}\n{pr.get('body') or ''}"
+                    for num in _extract_closing_issues(text, repository):
+                        if num not in candidates:
+                            candidates.append(num)
+
+    if not candidates:
+        return
+    if client is None:
+        report["warnings"].append(
+            "found closing issue reference(s) "
+            + ", ".join(f"#{n}" for n in candidates)
+            + " but TOKEN/GITHUB_REPOSITORY is unavailable; skipping issue label cleanup"
+        )
+        return
+
+    from rosettalean_worker.github import GitHubError
+
+    all_verified = set(_verified_lean_files(manifest))
+    claim_label = manifest.claim_label
+    open_label = manifest.open_label
+    verified_label = manifest.verified_label
+
+    for number in candidates:
+        try:
+            issue = client.get_issue(owner, name, number)
+        except GitHubError as exc:
+            report["warnings"].append(f"cannot inspect linked issue #{number}: {exc}")
+            continue
+        if issue.state != "closed":
+            continue
+        target_lean = _issue_lean_file(issue.body)
+        if target_lean is not None and target_lean not in verified_synced and target_lean not in all_verified:
+            continue
+        removed: list[str] = []
+        added: list[str] = []
+        failed = False
+        for stale in (claim_label, open_label):
+            if stale and stale in issue.labels and stale not in removed:
+                try:
+                    client.remove_label(owner, name, number, stale)
+                    removed.append(stale)
+                except GitHubError as exc:
+                    report["warnings"].append(
+                        f"cannot remove label {stale!r} on closed issue #{number} (token may lack issues:write): {exc}"
+                    )
+                    failed = True
+                    break
+        if not failed and verified_label and verified_label not in issue.labels:
+            try:
+                client.add_labels(owner, name, number, [verified_label])
+                added.append(verified_label)
+            except GitHubError as exc:
+                report["warnings"].append(
+                    f"cannot add label {verified_label!r} on closed issue #{number} (token may lack issues:write): {exc}"
+                )
+                failed = True
+        report["closed_issues"].append(
+            {
+                "issue": number,
+                "removed_labels": removed,
+                "added_labels": added,
+                "ok": not failed,
+            }
+        )
 
 
 def _build_sbom(processed: list[dict[str, Any]], backends: list[str], now: str) -> dict[str, Any]:
@@ -608,6 +881,11 @@ def _finish(report: dict[str, Any]) -> int:
             f"* {pair.get('lean_file')}: {state}"
             + (f" ({len(pair.get('contributors') or [])} contributor(s))" if pair.get("ok") else "")
         )
+    for issue_entry in report.get("closed_issues") or []:
+        lines.append(
+            f"* closed issue #{issue_entry.get('issue')}: "
+            + ("updated" if issue_entry.get("ok") else "warning (see warnings)")
+        )
     for warning in report.get("warnings") or []:
         lines.append(f"* warning: {warning}")
     for message in report.get("errors") or []:
@@ -624,7 +902,21 @@ def _finish(report: dict[str, Any]) -> int:
     return 0 if report["ok"] else 1
 
 
-def main() -> int:
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Sync RosettaLean attribution artifacts.")
+    parser.add_argument("--all", action="store_true", help="Re-sync every verified pair in the repository.")
+    parser.add_argument(
+        "--repair-sbom",
+        action="store_true",
+        help="Regenerate missing or fallback-empty papers/sbom/*.toml files for verified pairs.",
+    )
+    return parser.parse_args([] if argv is None else list(argv))
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parse_args(argv)
+    sync_all = args.all or os.environ.get("SYNC_ALL", "").strip().lower() == "true"
+    repair_missing_sbom = args.repair_sbom or os.environ.get("REPAIR_SBOM", "").strip().lower() == "true"
     report: dict[str, Any] = {
         "stage": "attribution_sync",
         "mode": "attribution-sync",
@@ -638,6 +930,7 @@ def main() -> int:
         "synced": 0,
         "pairs": [],
         "authors": [],
+        "closed_issues": [],
         "artifacts": {},
         "warnings": [],
         "errors": [],
@@ -655,7 +948,11 @@ def main() -> int:
         if backend in ("auto", "lean"):
             from rosettalean_verifier.sandbox import DockerSandbox, SandboxConfig
 
-            docker = DockerSandbox(SandboxConfig.from_manifest(manifest))
+            config = SandboxConfig.from_manifest(manifest)
+            image = os.environ.get("IMAGE", "").strip()
+            if image:
+                config.image = image
+            docker = DockerSandbox(config)
             if docker.available():
                 sandbox = docker
             elif backend == "lean":
@@ -669,13 +966,14 @@ def main() -> int:
                 report["warnings"].append(
                     "docker sandbox unavailable: using the textual source heuristic"
                 )
-        changed_lean, base, head = _changed_lean_paths(manifest)
+        changed_lean, base, head = _changed_lean_paths(manifest, sync_all=sync_all)
         report["base_sha"] = base
         report["head_sha"] = head
         report["changed_paths"] = changed_lean
         report["checked"] = len(changed_lean)
         now = utc_now_iso()
         processed: list[dict[str, Any]] = []
+        verified_synced: set[str] = set()
         for lean_path in changed_lean:
             try:
                 entry, dag = _sync_pair(lean_path, manifest, base, head, backend, sandbox)
@@ -694,12 +992,24 @@ def main() -> int:
             report["errors"].extend(entry.get("errors") or [])
             if entry.get("ok"):
                 report["synced"] += 1
+                verified_synced.add(lean_path)
                 if dag is not None:
-                    processed.append({"lean_file": lean_path, "dag": dag})
+                    processed.append({"lean_file": lean_path, "dag": dag, "backend": entry.get("backend", "")})
             elif entry.get("skipped"):
                 continue
             else:
                 report["ok"] = False
+
+        if sandbox is not None or repair_missing_sbom:
+            repair_targets = _sbom_repair_candidates(
+                manifest,
+                {str(item["lean_file"]) for item in processed},
+                include_missing=repair_missing_sbom,
+            )
+            if repair_targets:
+                processed.extend(
+                    _repair_sboms(repair_targets, manifest, base, head, backend, sandbox, report)
+                )
 
         rows, author_warnings = _aggregate_authors(manifest)
         report["warnings"].extend(author_warnings)
@@ -714,10 +1024,15 @@ def main() -> int:
         if papers_sbom is not None:
             report["artifacts"]["papers_sbom"] = str(papers_sbom)
 
-        sbom = _build_sbom(processed, [entry.get("backend", "") for entry in report["pairs"]], now)
+        sbom_backends = [entry.get("backend", "") for entry in report["pairs"]] + [
+            str(item.get("backend", "")) for item in processed if item.get("backend")
+        ]
+        sbom = _build_sbom(processed, sbom_backends, now)
         sbom_path = write_json("sbom.json", sbom)
         report["artifacts"]["sbom"] = str(sbom_path)
         report["sbom_totals"] = sbom["totals"]
+
+        _reconcile_closed_issues(report, manifest, base, head, verified_synced)
 
         if report["errors"]:
             report["ok"] = False
@@ -736,4 +1051,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))

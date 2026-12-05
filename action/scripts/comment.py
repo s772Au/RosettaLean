@@ -51,7 +51,12 @@ def main() -> int:
         return 0
     owner, _, name = repository.partition("/")
     number = int(number_raw)
-    client = GitHubClient(GitHubConfig(token=token))
+    api = (
+        os.environ.get("GITHUB_API_URL")
+        or os.environ.get("GITHUB_API")
+        or "https://api.github.com"
+    ).strip() or "https://api.github.com"
+    client = GitHubClient(GitHubConfig(token=token, api=api))
     try:
         comments = client.list_comments(owner, name, number)
     except GitHubError as exc:

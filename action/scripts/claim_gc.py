@@ -239,6 +239,55 @@ def _expire_issue(
     print(f"expired lease on #{issue.number} (holder @{lease.login}): {reason}")
 
 
+def _cleanup_closed_issues(
+    report: dict[str, Any],
+    client: GitHubClient,
+    owner: str,
+    name: str,
+    claim_label: str,
+    open_label: str,
+) -> None:
+    """Remove stale claim/open labels left on closed issues."""
+    try:
+        closed_claimed = client.list_issues(owner, name, state="closed", labels=[claim_label], limit=UNBOUNDED)
+    except GitHubError as exc:
+        report["errors"].append(f"cannot list closed claimed issues: {exc}")
+        return
+    closed_by_number: dict[int, Issue] = {issue.number: issue for issue in closed_claimed}
+    report["checked"] += len(closed_claimed)
+    if open_label and open_label != claim_label:
+        try:
+            closed_open = client.list_issues(owner, name, state="closed", labels=[open_label], limit=UNBOUNDED)
+        except GitHubError as exc:
+            report["warnings"].append(f"cannot list closed {open_label!r} issues: {exc}")
+        else:
+            for issue in closed_open:
+                closed_by_number.setdefault(issue.number, issue)
+    for number in sorted(closed_by_number):
+        issue = closed_by_number[number]
+        removed: list[str] = []
+        for label in (claim_label, open_label):
+            if not label or label not in issue.labels or label in removed:
+                continue
+            try:
+                client.remove_label(owner, name, issue.number, label)
+                removed.append(label)
+            except GitHubError as exc:
+                report["errors"].append(f"cannot remove the {label!r} label from closed #{issue.number}: {exc}")
+        if removed:
+            report["closed_cleaned"] += 1
+            report["details"].append(
+                {
+                    "issue": issue.number,
+                    "state": "closed",
+                    "removed_labels": removed,
+                    "reason": "issue is closed",
+                    "action": "closed_label_removed",
+                }
+            )
+            print(f"removed stale label(s) {', '.join(removed)} from closed #{issue.number}")
+
+
 def _finish(report: dict[str, Any]) -> int:
     path = write_json("claim-gc.json", report)
     lines = [
@@ -246,6 +295,7 @@ def _finish(report: dict[str, Any]) -> int:
         "",
         f"* claimed issues checked: {report['checked']}",
         f"* expired and released: {report['expired']}",
+        f"* closed issues cleaned: {report.get('closed_cleaned', 0)}",
         f"* still active: {report['kept']}",
         f"* TTL: {report['ttl_hours']}h",
         f"* trusted lease bots: {', '.join(report.get('trusted_claim_bots') or []) or '(none)'}",
@@ -255,6 +305,9 @@ def _finish(report: dict[str, Any]) -> int:
     for detail in report["details"]:
         if detail.get("action") == "label_removed":
             lines.append(f"* #{detail['issue']}: released @{detail['login']} ({detail['reason']})")
+        elif detail.get("action") == "closed_label_removed":
+            removed = ", ".join(detail.get("removed_labels") or [])
+            lines.append(f"* #{detail['issue']}: cleaned stale label(s) [{removed}] from closed issue")
         else:
             lines.append(f"* #{detail['issue']}: kept lease for @{detail['login']} ({detail['reason']})")
     for warning in report["warnings"]:
@@ -268,7 +321,7 @@ def _finish(report: dict[str, Any]) -> int:
         print(f"::error::{message}")
     print(
         f"claim-gc checked {report['checked']} issue(s), expired {report['expired']},"
-        f" kept {report['kept']}"
+        f" cleaned {report.get('closed_cleaned', 0)} closed, kept {report['kept']}"
     )
     return 0 if not report["errors"] else 1
 
@@ -280,6 +333,7 @@ def main() -> int:
         "ok": False,
         "checked": 0,
         "expired": 0,
+        "closed_cleaned": 0,
         "kept": 0,
         "ttl_hours": None,
         "label": "",
@@ -307,6 +361,7 @@ def main() -> int:
             return _finish(report)
 
         claim_label = manifest.claim_label
+        open_label = manifest.open_label
         ttl_hours = float(manifest.claim_timeout_hours)
         bots = trusted_claim_bots(manifest)
         trusted = trusted_set(bots)
@@ -362,6 +417,7 @@ def main() -> int:
                         "action": "kept",
                     }
                 )
+        _cleanup_closed_issues(report, client, owner, name, claim_label, open_label)
         report["ok"] = not report["errors"]
         return _finish(report)
     except SystemExit:

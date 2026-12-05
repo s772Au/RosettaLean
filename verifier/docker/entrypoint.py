@@ -31,9 +31,11 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
+import tomllib
 
 REPORT_BEGIN = "ROSETTALEAN_REPORT_BEGIN"
 REPORT_END = "ROSETTALEAN_REPORT_END"
@@ -49,6 +51,8 @@ META_DIR = "/deps/lean_meta"
 # host has no lake; a read-only /deps/lean_meta mount takes precedence when present.
 IMAGE_META_DIR = "/opt/rosettalean_meta/.lake/build/lib/lean"
 OUT_DIR = "/out"
+SRC_DIR = "/src"
+WORKDIR = "/work/repo"
 GIT_SAFE_DIRECTORY = {
     "GIT_CONFIG_COUNT": "1",
     "GIT_CONFIG_KEY_0": "safe.directory",
@@ -63,7 +67,7 @@ def _emit(report: dict) -> None:
 
 
 def _toolchain_file() -> str | None:
-    path = "/src/lean-toolchain"
+    path = os.path.join(SRC_DIR, "lean-toolchain")
     if not os.path.isfile(path):
         return None
     with open(path, "r", encoding="utf-8") as handle:
@@ -104,6 +108,9 @@ def _find_symlink(root: str) -> str | None:
     packages_dir = os.path.join(lake_dir, "packages")
     if os.path.islink(packages_dir):
         return ".lake/packages"
+    build_dir = os.path.join(lake_dir, "build")
+    if os.path.islink(build_dir):
+        return ".lake/build"
     skip_relative = {".git", ".lake/packages", ".lake/build"}
     for base, dirs, files in os.walk(root_abs):
         relative_base = os.path.relpath(base, root_abs).replace("\\", "/")
@@ -136,9 +143,10 @@ def _ignore(dirpath: str, names: list[str]) -> list[str]:
     # Normalise independently of the host path separator so the same helper can be
     # unit-tested on Windows while the container runs Linux.
     normalized = dirpath.replace("\\", "/").rstrip("/")
-    if normalized == "/src" and ".git" in names:
+    src_norm = SRC_DIR.replace("\\", "/").rstrip("/")
+    if normalized == src_norm and ".git" in names:
         ignored.append(".git")
-    if normalized == "/src/.lake":
+    if normalized == f"{src_norm}/.lake":
         for entry in ("packages", "build"):
             if entry in names:
                 ignored.append(entry)
@@ -162,12 +170,167 @@ def _toolchain_bin_dir() -> str | None:
     return None
 
 
-def _lean_lib_paths() -> list[str]:
+IMPORT_RE = re.compile(
+    r"(?m)^\s*(?:public\s+|meta\s+)?import\s+(?:all\s+)?([A-Za-z_«»][A-Za-z0-9_'«»]*(?:\.[A-Za-z_«»][A-Za-z0-9_'«»]*)*)"
+)
+MAX_COPY_BUILD_BYTES = 512 * 1024 * 1024
+
+
+def _strip_lean_comments_and_strings(source: str) -> str:
+    """Blank out comments and string literals while keeping newlines intact."""
+    out: list[str] = []
+    i = 0
+    length = len(source)
+    block_depth = 0
+    while i < length:
+        if block_depth > 0:
+            if source[i : i + 2] == "/-":
+                block_depth += 1
+                out.append("  ")
+                i += 2
+            elif source[i : i + 2] == "-/":
+                block_depth -= 1
+                out.append("  ")
+                i += 2
+            else:
+                out.append("\n" if source[i] == "\n" else " ")
+                i += 1
+            continue
+        if source[i : i + 2] == "--":
+            while i < length and source[i] != "\n":
+                i += 1
+            continue
+        if source[i : i + 2] == "/-":
+            block_depth = 1
+            out.append("  ")
+            i += 2
+            continue
+        if source[i] == '"':
+            out.append(" ")
+            i += 1
+            while i < length:
+                if source[i] == "\\":
+                    i += 2
+                    continue
+                if source[i] == '"':
+                    i += 1
+                    break
+                if source[i] == "\n":
+                    out.append("\n")
+                i += 1
+            continue
+        out.append(source[i])
+        i += 1
+    return "".join(out)
+
+
+def _parse_imports(source: str) -> list[str]:
+    """Return ordered, deduplicated Lean module names imported by *source*."""
+    cleaned = _strip_lean_comments_and_strings(source)
+    modules: list[str] = []
+    seen: set[str] = set()
+    for match in IMPORT_RE.finditer(cleaned):
+        raw = match.group(1).replace("«", "").replace("»", "")
+        if raw and raw not in seen:
+            seen.add(raw)
+            modules.append(raw)
+    return modules
+
+
+def _lake_src_dirs(workdir: str) -> list[str]:
+    """Return repository-relative source directories configured by lakefile.toml."""
+    dirs = ["."]
+    lakefile = os.path.join(workdir, "lakefile.toml")
+    if not os.path.isfile(lakefile):
+        return dirs
+    try:
+        with open(lakefile, "rb") as handle:
+            data = tomllib.load(handle)
+    except (OSError, tomllib.TOMLDecodeError):
+        return dirs
+    candidates: list[str] = []
+    top_src = data.get("srcDir")
+    if isinstance(top_src, str) and top_src.strip():
+        candidates.append(top_src.strip())
+    for key in ("lean_lib", "lean_exe"):
+        entries = data.get(key)
+        if isinstance(entries, list):
+            for entry in entries:
+                if isinstance(entry, dict) and isinstance(entry.get("srcDir"), str):
+                    candidates.append(entry["srcDir"].strip())
+    workdir_real = os.path.realpath(workdir)
+    for item in candidates:
+        norm = item.replace("\\", "/").strip("/") or "."
+        resolved = os.path.realpath(os.path.join(workdir_real, norm))
+        if resolved == workdir_real or resolved.startswith(workdir_real + os.sep):
+            if norm not in dirs:
+                dirs.append(norm)
+    return dirs
+
+
+def _resolve_local_module(workdir: str, module: str, src_dirs: list[str]) -> str | None:
+    """Resolve *module* to a local .lean file inside *workdir*, or None if external."""
+    parts = [part for part in module.split(".") if part]
+    if not parts or any(part in (".", "..") or "/" in part or "\\" in part for part in parts):
+        return None
+    workdir_real = os.path.realpath(workdir)
+    for src_dir in src_dirs:
+        base = workdir_real if src_dir == "." else os.path.realpath(os.path.join(workdir_real, src_dir))
+        candidate = os.path.realpath(os.path.join(base, *parts) + ".lean")
+        if candidate.startswith(workdir_real + os.sep) and os.path.isfile(candidate):
+            return candidate
+    return None
+
+
+def _discover_local_imports(workdir: str, entry_files: list[str]) -> list[str]:
+    """Transitive local project modules imported by *entry_files* in dependency order."""
+    src_dirs = _lake_src_dirs(workdir)
+    workdir_real = os.path.realpath(workdir)
+    ordered: list[str] = []
+    visited: set[str] = set()
+    visiting: set[str] = set()
+
+    def visit_module(module: str, file_path: str) -> None:
+        if module in visited or module in visiting:
+            return
+        visiting.add(module)
+        try:
+            with open(file_path, "r", encoding="utf-8", errors="replace") as handle:
+                source = handle.read()
+        except OSError:
+            visiting.discard(module)
+            return
+        for dep in _parse_imports(source):
+            dep_path = _resolve_local_module(workdir, dep, src_dirs)
+            if dep_path is not None:
+                visit_module(dep, dep_path)
+        visiting.discard(module)
+        visited.add(module)
+        ordered.append(module)
+
+    for rel in entry_files:
+        path = os.path.realpath(os.path.join(workdir_real, rel))
+        if not path.startswith(workdir_real + os.sep) or not os.path.isfile(path):
+            continue
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as handle:
+                source = handle.read()
+        except OSError:
+            continue
+        for dep in _parse_imports(source):
+            dep_path = _resolve_local_module(workdir, dep, src_dirs)
+            if dep_path is not None:
+                visit_module(dep, dep_path)
+    return ordered
+
+
+def _lean_lib_paths(*, include_build_dir: bool = True) -> list[str]:
     """LEAN_PATH entries exposed by the read-only mounts (Lean 4.36 layout)."""
     paths: list[str] = []
-    build_lib = os.path.join(BUILD_DIR, "lib", "lean")
-    if os.path.isdir(build_lib):
-        paths.append(build_lib)
+    if include_build_dir:
+        build_lib = os.path.join(BUILD_DIR, "lib", "lean")
+        if os.path.isdir(build_lib):
+            paths.append(build_lib)
     if os.path.isdir(PACKAGES_DIR):
         for name in sorted(os.listdir(PACKAGES_DIR)):
             lib = os.path.join(PACKAGES_DIR, name, ".lake", "build", "lib", "lean")
@@ -180,19 +343,64 @@ def _lean_lib_paths() -> list[str]:
     return paths
 
 
-def _prepare_packages(workdir: str) -> None:
-    """Link the read-only package cache into the work tree for lake resolution."""
+def _dir_size_and_safe(root: str, limit: int) -> tuple[int, bool]:
+    total = 0
+    for base, dirs, files in os.walk(root):
+        for name in list(dirs) + list(files):
+            path = os.path.join(base, name)
+            if os.path.islink(path):
+                return total, False
+            if os.path.isfile(path):
+                try:
+                    total += os.path.getsize(path)
+                except OSError:
+                    return total, False
+                if total > limit:
+                    return total, True
+    return total, True
+
+
+def _copy_writable_tree(src: str, dst: str) -> None:
+    shutil.copytree(src, dst, symlinks=False, copy_function=shutil.copyfile, dirs_exist_ok=True)
+    for base, dirs, files in os.walk(dst):
+        try:
+            os.chmod(base, os.stat(base).st_mode | stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR)
+        except OSError:
+            pass
+        for name in files:
+            path = os.path.join(base, name)
+            try:
+                os.chmod(path, os.stat(path).st_mode | stat.S_IRUSR | stat.S_IWUSR)
+            except OSError:
+                pass
+
+
+def _prepare_packages(workdir: str, *, need_writable_build: bool = False) -> None:
+    """Link the read-only package cache and prepare .lake/build inside *workdir*."""
     lake_dir = os.path.join(workdir, ".lake")
     if os.path.isdir(PACKAGES_DIR):
         os.makedirs(lake_dir, exist_ok=True)
         link = os.path.join(lake_dir, "packages")
         if not os.path.exists(link):
             os.symlink(PACKAGES_DIR, link)
+    work_build = os.path.join(lake_dir, "build")
+    if not need_writable_build:
+        if os.path.isdir(BUILD_DIR):
+            os.makedirs(lake_dir, exist_ok=True)
+            if not os.path.exists(work_build):
+                os.symlink(BUILD_DIR, work_build)
+        return
+    os.makedirs(work_build, exist_ok=True)
     if os.path.isdir(BUILD_DIR):
-        os.makedirs(lake_dir, exist_ok=True)
-        link = os.path.join(lake_dir, "build")
-        if not os.path.exists(link):
-            os.symlink(BUILD_DIR, link)
+        total, safe = _dir_size_and_safe(BUILD_DIR, MAX_COPY_BUILD_BYTES)
+        if safe and total <= MAX_COPY_BUILD_BYTES:
+            _copy_writable_tree(BUILD_DIR, work_build)
+        elif safe:
+            build_lib = os.path.join(BUILD_DIR, "lib")
+            if os.path.isdir(build_lib):
+                lib_size, lib_safe = _dir_size_and_safe(build_lib, MAX_COPY_BUILD_BYTES)
+                if lib_safe and lib_size <= MAX_COPY_BUILD_BYTES:
+                    _copy_writable_tree(build_lib, os.path.join(work_build, "lib"))
 
 
 def _build_axiom_check(workdir: str, relative: str, declarations: list[str]) -> tuple[str, str] | None:
@@ -349,17 +557,20 @@ def main(argv: list[str]) -> int:
     if expected is None:
         return fail("repository has no lean-toolchain pin; refusing to compile with an unpinned kernel")
 
-    symlink = _find_symlink("/src")
+    symlink = _find_symlink(SRC_DIR)
     if symlink:
         return fail(f"repository contains a symbolic link ({symlink}); sandbox refuses to follow it", symlink=symlink)
 
-    workdir = "/work/repo"
+    workdir = WORKDIR
     shutil.rmtree(workdir, ignore_errors=True)
     try:
-        shutil.copytree("/src", workdir, symlinks=False, ignore=_ignore, dirs_exist_ok=True)
+        shutil.copytree(SRC_DIR, workdir, symlinks=False, ignore=_ignore, dirs_exist_ok=True)
     except OSError as exc:
         return fail(f"copy failed: {exc}")
-    _prepare_packages(workdir)
+
+    target_entries = probe_list if mode == "extract" else probe_files
+    local_imports = _discover_local_imports(workdir, target_entries)
+    _prepare_packages(workdir, need_writable_build=bool(local_imports))
 
     default_path = os.environ.get("PATH", "/opt/elan/bin:/usr/local/bin:/usr/bin:/bin")
     toolchain_bin = _toolchain_bin_dir()
@@ -371,25 +582,40 @@ def main(argv: list[str]) -> int:
         "LEAN_NUM_THREADS": "1",
         **GIT_SAFE_DIRECTORY,
     }
-    extra_path = _lean_lib_paths()
+    extra_path = _lean_lib_paths(include_build_dir=not bool(local_imports))
     if extra_path:
         env["LEAN_PATH"] = ":".join(extra_path)
+
+    deadline = time.monotonic() + timeout
+
+    def _remaining_timeout() -> float:
+        return max(10.0, deadline - time.monotonic())
 
     if mode == "extract":
         results = []
         ok = True
-        for rel in probe_list:
-            probe_path = os.path.join(workdir, rel)
-            if not os.path.isfile(probe_path):
-                ok = False
-                results.append({"file": rel, "exit_code": None, "stdout": "", "stderr": "probe file missing", "duration_s": 0})
-                continue
-            result = _run_lake(workdir, ["lake", "env", "lean", rel], env, timeout)
-            result["file"] = rel
-            results.append(result)
-            ok = ok and result["exit_code"] == 0
         allow_sorry = os.environ.get("ROSETTALEAN_ALLOW_SORRY_EXTRACT") == "1"
-        sorry_warnings = _scan_sorry(results)
+        build_sorry_warnings: list[str] = []
+        if local_imports:
+            build_res = _run_lake(workdir, ["lake", "build", *local_imports], env, _remaining_timeout())
+            build_res["file"] = "lake build " + " ".join(local_imports)
+            build_sorry_warnings = _scan_sorry([build_res])
+            if build_res["exit_code"] != 0 or (build_sorry_warnings and not allow_sorry):
+                results.append(build_res)
+            if build_res["exit_code"] != 0:
+                ok = False
+        if ok:
+            for rel in probe_list:
+                probe_path = os.path.join(workdir, rel)
+                if not os.path.isfile(probe_path):
+                    ok = False
+                    results.append({"file": rel, "exit_code": None, "stdout": "", "stderr": "probe file missing", "duration_s": 0})
+                    continue
+                result = _run_lake(workdir, ["lake", "env", "lean", rel], env, _remaining_timeout())
+                result["file"] = rel
+                results.append(result)
+                ok = ok and result["exit_code"] == 0
+        sorry_warnings = list(dict.fromkeys(build_sorry_warnings + _scan_sorry(results)))
         # A kernel-type probe must elaborate an open_sorry base signature; the
         # resulting type JSON is still parsed by the caller, while head-side sorry
         # is rejected by preflight/compile/axiom audit. DAG probes never set this.
@@ -423,12 +649,24 @@ def main(argv: list[str]) -> int:
     files = probe_files
     results = []
     ok = True
-    for rel in files:
-        result = _run_lake(workdir, ["lake", "env", "lean", rel], env, timeout)
-        result["file"] = rel
-        results.append(result)
-        ok = ok and result["exit_code"] == 0
-    sorry_warnings = _scan_sorry(results)
+    build_ok = True
+    build_sorry_warnings = []
+    if local_imports:
+        build_res = _run_lake(workdir, ["lake", "build", *local_imports], env, _remaining_timeout())
+        build_res["file"] = "lake build " + " ".join(local_imports)
+        build_sorry_warnings = _scan_sorry([build_res])
+        if build_res["exit_code"] != 0 or build_sorry_warnings:
+            results.append(build_res)
+        if build_res["exit_code"] != 0:
+            ok = False
+            build_ok = False
+    if build_ok:
+        for rel in files:
+            result = _run_lake(workdir, ["lake", "env", "lean", rel], env, _remaining_timeout())
+            result["file"] = rel
+            results.append(result)
+            ok = ok and result["exit_code"] == 0
+    sorry_warnings = list(dict.fromkeys(build_sorry_warnings + _scan_sorry(results)))
     if sorry_warnings:
         ok = False
 
@@ -440,7 +678,9 @@ def main(argv: list[str]) -> int:
     except json.JSONDecodeError:
         targets = {}
         axiom_problems.append("ROSETTALEAN_AXIOM_TARGETS is not valid JSON")
-    for relative, declarations in targets.items():
+    if not build_ok and targets:
+        axiom_problems.append("imported project modules failed to build; axiom audit skipped")
+    for relative, declarations in (targets.items() if build_ok else ()):
         if not declarations:
             continue
         check = _build_axiom_check(workdir, relative, list(declarations))
@@ -448,7 +688,7 @@ def main(argv: list[str]) -> int:
             axiom_problems.append(f"axiom audit target {relative!r} is missing")
             continue
         check_name, check_path = check
-        result = _run_lake(workdir, ["lake", "env", "lean", check_name], env, timeout)
+        result = _run_lake(workdir, ["lake", "env", "lean", check_name], env, _remaining_timeout())
         try:
             os.unlink(check_path)
         except OSError:
