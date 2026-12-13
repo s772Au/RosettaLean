@@ -5,7 +5,7 @@ Docker and without a Lean toolchain** (the Lean build test skips itself when `la
 is absent).
 
 ```bash
-pytest -q                 # 410 tests, ~46s in WSL; 409 on Windows (Lean build test skipped)
+pytest -q                 # 462 tests (the Lean build test skips without a toolchain); ~6min on a loaded Windows host
 pytest tests/test_preflight.py -q -k forbidden
 ```
 
@@ -35,6 +35,10 @@ pytest tests/test_preflight.py -q -k forbidden
 | `test_driver.py` | Windows path normalisation, content-addressed build cache, graceful degradation without `lake` |
 | `test_rsi.py` | compression gain, cross-branch bridge, human-anchor BFS, trivial-identity policy, `rsi` CLI |
 | `test_action_modes.py` | action `claim`/`claim-gc`/`attribution-sync`/`summarize` against a GitHub REST mock; RSI integration |
+| `test_round2.py` | contract v1.1 hardening regressions: forged-claim leases, pagination, kernel-type requirement, protected build artifacts, RSI label scoping |
+| `test_round3.py` | round-3 runtime close-out regressions: container entrypoint behaviour, image-baked RosettaLeanMeta, attribution-sync SBOM/AUTHORS regeneration, trajectory merge |
+| `test_docs_consistency.py` | the published documents cannot drift from the implementation: repository paths, documented CLI commands and flags, published test count, action interface, documented Dockerfiles, toolchain pins, test coverage map |
+| `test_round5.py` | fail-closed admission: an unterminated interpolated string is rejected instead of hiding its tail, the independent text scanner disagrees loudly when the tokenizer goes blind, `warn.*` warning suppression and import-line swallowing are rejected, the kernel axiom audit covers def/abbrev/instance/axiom/opaque, and `[verifier]` manifest extras reach preflight, the CLI and the action |
 
 ## Fixtures
 

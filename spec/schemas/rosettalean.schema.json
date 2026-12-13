@@ -181,7 +181,43 @@
         "memory_limit": { "type": "string", "pattern": "^(\\d+)(m|g)$", "default": "8g" },
         "cpu_limit": { "type": "number", "minimum": 0.1, "maximum": 64, "default": 2.0 },
         "pids_limit": { "type": "integer", "minimum": 16, "default": 256 },
-        "docker_image": { "type": "string", "default": "rosettalean/verifier:0.1.0" }
+        "docker_image": { "type": "string", "default": "rosettalean/verifier:0.1.0" },
+        "forbidden_identifiers": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "default": [],
+          "description": "Extra identifiers the repository forbids in theorem modules (extends the built-in rule set without patching code)."
+        },
+        "forbidden_namespaces": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "default": [],
+          "description": "Extra namespaces whose members are forbidden (for example a downstream IO wrapper)."
+        },
+        "forbidden_attributes": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "default": [],
+          "description": "Extra attributes that must not appear in theorem modules."
+        },
+        "forbidden_import_prefixes": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "default": [],
+          "description": "Extra import prefixes that must not be imported by theorem modules."
+        },
+        "shadowed_names": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "default": [],
+          "description": "Extra core names a declaration may not shadow."
+        },
+        "disabled_rule_ids": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "default": [],
+          "description": "Built-in rule ids to disable; use sparingly and document why."
+        }
       }
     },
     "worker": {

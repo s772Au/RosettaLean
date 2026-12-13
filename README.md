@@ -55,7 +55,7 @@ contribution scoring interact.
 
 ```bash
 python -m pip install -e ".[dev]"
-pytest                                  # 410 tests (409 on Windows without Lean)
+pytest                                  # 462 tests (the Lean build test skips without a toolchain)
 ```
 
 Local checks on a downstream repository:
@@ -233,7 +233,7 @@ the trajectory hash that links the proof to its generation evidence.
 ## Development
 
 ```bash
-pytest -q                 # 410 tests (409 on Windows without Lean); no network, no Docker
+pytest -q                 # 462 tests (the Lean build test skips without a toolchain); no network, no Docker
 cd lean_meta && lake build  # Lean 4.36.0 extractor build (verified under WSL2)
 docker build -f verifier/Dockerfile -t rosettalean/verifier:0.1.0 .
 ```

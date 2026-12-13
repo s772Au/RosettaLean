@@ -395,6 +395,8 @@ SHADOWED_BASE_NAMES = frozenset(
     """.split()
 )
 
+WARN_SORRY_OPTION = "warn.sorry"
+
 SHADOW_DECLARATION_KEYWORDS = frozenset(
     {"theorem", "lemma", "def", "abbrev", "inductive", "structure", "class", "instance", "opaque", "axiom"}
 )
@@ -461,11 +463,13 @@ def structural_hazards(
     forbidden_attributes: frozenset[str] | set[str] | None = None,
     forbidden_import_prefixes: tuple[str, ...] | None = None,
     shadowed_names: frozenset[str] | set[str] | None = None,
+    disabled_rules: frozenset[str] | set[str] = frozenset(),
 ) -> list[Hazard]:
     """Detect import/attribute/shadow hazards that need more than one token."""
     attributes = frozenset(forbidden_attributes or FORBIDDEN_ATTRIBUTES)
     imports = tuple(forbidden_import_prefixes or FORBIDDEN_IMPORT_PREFIXES)
     shadows = frozenset(shadowed_names or SHADOWED_BASE_NAMES)
+    disabled = frozenset(disabled_rules)
     hazards: list[Hazard] = []
 
     for region in _attribute_regions(tokens):
@@ -503,12 +507,44 @@ def structural_hazards(
                             token=tokens[cursor],
                         )
                     )
+                elif option == WARN_SORRY_OPTION:
+                    # `set_option warn.sorry false` silences the "declaration uses
+                    # sorry" warning the kernel audit relies on, so a proof with a
+                    # placeholder can compile "cleanly" (red-team P1).
+                    hazards.append(
+                        Hazard(
+                            rule="warning_suppression",
+                            category="reliability",
+                            message=f"option {option!r} suppresses the compiler warning the admission audit depends on",
+                            remediation="Never silence compiler warnings in theorem files; a sorry must stay visible.",
+                            token=tokens[cursor],
+                        )
+                    )
+                elif option.startswith("warn."):
+                    hazards.append(
+                        Hazard(
+                            rule="warning_suppression",
+                            category="reliability",
+                            message=f"option {option!r} silences a compiler warning",
+                            remediation="Warnings are admission evidence; do not silence warn.* options in theorem files.",
+                            token=tokens[cursor],
+                        )
+                    )
                 break
             index = cursor + 1
             continue
         if token.kind == "ident" and normalize_identifier(token.value) == "import":
             cursor = index + 1
-            while cursor < length and tokens[cursor].kind == "ident":
+            # An import statement names exactly one module, and the tokenizer
+            # discards newlines, so scanning "all following ident tokens" would
+            # swallow the next declarations: a `set_option warn.sorry false` or a
+            # second `import Lean` written on the following line must stay visible.
+            import_line = token.line
+            while (
+                cursor < length
+                and tokens[cursor].kind == "ident"
+                and tokens[cursor].line == import_line
+            ):
                 imported = normalize_identifier(tokens[cursor].value)
                 if any(imported == prefix or imported.startswith(prefix + ".") for prefix in imports):
                     hazards.append(
@@ -542,7 +578,10 @@ def structural_hazards(
                     token=name_token,
                 )
             )
-    return hazards
+    # `rules.disabled_rule_ids` must apply to structural hazards exactly as it does to
+    # single-token rules; otherwise a manifest could not relax (for example) the
+    # resource-bomb option for a repository that deliberately needs a larger budget.
+    return [hazard for hazard in hazards if hazard.rule not in disabled]
 
 
 @dataclass(frozen=True)

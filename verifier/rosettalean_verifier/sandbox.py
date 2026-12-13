@@ -199,15 +199,28 @@ def build_axiom_check_source(source: str, declarations: Sequence[str]) -> str:
 
 
 def axiom_targets_for_sources(sources: Mapping[str, str]) -> dict[str, list[str]]:
-    """Derive theorem/lemma declarations to audit from changed Lean sources."""
-    from .signature import parse_declarations
+    """Derive the declarations to audit from changed Lean sources.
+
+    The audit covers every declaration kind that can carry an axiom dependency in
+    the compiled environment (theorem/lemma/def/abbrev/instance/axiom/opaque), not
+    just theorems: red-team P1 showed that a `def bad : False := by sorry` with the
+    sorry warning suppressed slipped through a theorem-only audit.
+    """
+    from .signature import audit_declarations
 
     targets: dict[str, list[str]] = {}
     for path, source in sources.items():
-        declarations = [decl.name for decl in parse_declarations(source) if decl.kind in ("theorem", "lemma")]
+        declarations = [decl.name for decl in audit_declarations(source)]
         if declarations:
             targets[path] = declarations
     return targets
+
+
+def auditable_declaration_count(source: str) -> int:
+    """Number of declarations the kernel audit is expected to cover for *source*."""
+    from .signature import audit_declarations
+
+    return len(audit_declarations(source))
 
 
 def check_name_for(path: str) -> str:

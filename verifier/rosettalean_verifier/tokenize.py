@@ -234,28 +234,144 @@ class _Scanner:
         return self.n if k < 0 else k
 
 
+_BACKSLASH = chr(92)
+_HASH = chr(35)
+_QUOTE = chr(34)
+_SINGLE_QUOTE = chr(39)
+_NEWLINE = chr(10)
+
+def _skip_string_literal(text: str, quote_index: int) -> int:
+    """Return the index one past the closing quote of a plain string literal."""
+    i = quote_index + 1
+    n = len(text)
+    while i < n:
+        if text[i] == _BACKSLASH:
+            i += 2
+            continue
+        if text[i] == _QUOTE:
+            return i + 1
+        i += 1
+    return n
+
+
+def _skip_raw_string(text: str, hash_start: int) -> int | None:
+    """Skip a raw string literal whose delimiter starts at *hash_start*."""
+    n = len(text)
+    hashes = 0
+    i = hash_start
+    while i < n and text[i] == _HASH:
+        hashes += 1
+        i += 1
+    if i >= n or text[i] != _QUOTE:
+        return None
+    terminator = _QUOTE + _HASH * hashes
+    end = text.find(terminator, i + 1)
+    return n if end < 0 else end + len(terminator)
+
+
+def _skip_char_literal(text: str, quote_index: int) -> int | None:
+    """Skip a Lean character literal, e.g. a single quoted character.
+
+    Returns one past the closing quote, or None when this quote character is a
+    prime/other token rather than a literal (identifiers such as x-prime).
+    """
+    n = len(text)
+    i = quote_index + 1
+    if i >= n or text[i] == _NEWLINE:
+        return None
+    if text[i] == _BACKSLASH:
+        i += 2
+        while i < n and text[i] != _SINGLE_QUOTE and text[i] != _NEWLINE:
+            i += 1
+        return i + 1 if i < n and text[i] == _SINGLE_QUOTE else None
+    if i + 1 < n and text[i + 1] == _SINGLE_QUOTE:
+        return i + 2
+    return None
+
+
+def _skip_block_comment(text: str, start: int) -> int:
+    n = len(text)
+    depth = 0
+    i = start
+    while i < n:
+        if text.startswith("/-", i):
+            depth += 1
+            i += 2
+        elif text.startswith("-/", i):
+            depth -= 1
+            i += 2
+            if depth == 0:
+                return i
+        else:
+            i += 1
+    return n
+
+
+def _find_interpolation_end_for_string(text: str, quote_index: int) -> int | None:
+    """Skip a complete interpolated string starting at its opening quote.
+
+    Returns one past the closing quote, or None when the string never closes.
+    """
+    i = quote_index + 1
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == _BACKSLASH:
+            i += 2
+            continue
+        if ch == _QUOTE:
+            return i + 1
+        if ch == "{":
+            end = _find_interpolation_end(text, i + 1)
+            if end is None:
+                return None
+            i = end + 1
+            continue
+        i += 1
+    return None
+
+
 def _find_interpolation_end(text: str, start: int) -> int | None:
     """Given *start* at the first char after an interpolation brace, return the
-    index of the matching closing brace (exclusive), or None."""
+    index of the matching closing brace, or None when it is unterminated.
+
+    The scan has to understand Lean lexical structure: a character literal whose
+    content is a quote, or a comment containing a quote, inside an interpolation
+    must not be mistaken for the start of a nested string. Otherwise the rest of
+    the file is swallowed and the admission scanners go blind (red-team P0).
+    """
     depth = 1
     i = start
     n = len(text)
     while i < n:
         ch = text[i]
-        if ch == "\\":
-            i += 2
+        if text.startswith("--", i):
+            newline = text.find(_NEWLINE, i)
+            i = n if newline < 0 else newline + 1
             continue
-        if ch == '"':
-            # skip a nested string literal, honouring escapes
+        if text.startswith("/-", i):
+            i = _skip_block_comment(text, i)
+            continue
+        if ch == "r" and i + 1 < n and (text[i + 1] == _HASH or text[i + 1] == _QUOTE):
+            end = _skip_raw_string(text, i + 1)
+            if end is not None:
+                i = end
+                continue
+        if ch in "smf" and i + 2 < n and text[i + 1] == "!" and text[i + 2] == _QUOTE:
+            end = _find_interpolation_end_for_string(text, i + 2)
+            if end is None:
+                return None
+            i = end
+            continue
+        if ch == _QUOTE:
+            i = _skip_string_literal(text, i)
+            continue
+        if ch == _SINGLE_QUOTE:
+            end = _skip_char_literal(text, i)
+            if end is not None:
+                i = end
+                continue
             i += 1
-            while i < n:
-                if text[i] == "\\":
-                    i += 2
-                    continue
-                if text[i] == '"':
-                    i += 1
-                    break
-                i += 1
             continue
         if ch == "{":
             depth += 1
@@ -269,6 +385,7 @@ def _find_interpolation_end(text: str, start: int) -> int | None:
             continue
         i += 1
     return None
+
 
 
 def _tokenize_interpolated(sc: _Scanner, prefix_end: int) -> list[Token]:
@@ -301,10 +418,21 @@ def _tokenize_interpolated(sc: _Scanner, prefix_end: int) -> list[Token]:
             inner_start = i + 1
             end = _find_interpolation_end(t, inner_start)
             if end is None:
-                # malformed interpolation: treat the rest as a string so the
-                # lexer never invents code that is not there
+                # Fail closed. An unterminated interpolation means the scanner
+                # cannot tell code from string content, so the remainder must be
+                # reported instead of being silently swallowed as a literal:
+                # red-team P0 showed a swallowed tail hiding an arbitrary axiom.
                 chunk = t[chunk_start : sc.n]
-                tokens.append(Token("str", chunk, start_line, start_col, chunk_start + sc.pos_offset, sc.n + sc.pos_offset))
+                tokens.append(
+                    Token(
+                        "invalid",
+                        chunk,
+                        start_line,
+                        start_col,
+                        chunk_start + sc.pos_offset,
+                        sc.n + sc.pos_offset,
+                    )
+                )
                 sc.i = sc.n
                 sc.advance_newlines(chunk_start, sc.n)
                 return tokens

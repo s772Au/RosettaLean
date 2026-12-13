@@ -272,8 +272,20 @@ def check_document(
         # P1-07: an `open_sorry` module is *allowed* to contain a sorry while the
         # proof is being written; every dangerous rule (sorryAx, axiom, native_decide,
         # IO, unsafe...) still applies. A `verified` module allows nothing.
-        disabled = ("sorry",) if status == "open_sorry" else ()
-        rule_set = RuleSet(disabled_rule_ids=disabled)
+        base_rules = manifest.rule_set()
+        if status == "open_sorry":
+            merged = tuple(dict.fromkeys(base_rules.disabled_rule_ids + ("sorry",)))
+            rule_set = RuleSet(
+                rules=base_rules.rules,
+                extra_forbidden_identifiers=base_rules.extra_forbidden_identifiers,
+                extra_forbidden_namespaces=base_rules.extra_forbidden_namespaces,
+                extra_forbidden_attributes=base_rules.extra_forbidden_attributes,
+                extra_forbidden_import_prefixes=base_rules.extra_forbidden_import_prefixes,
+                extra_shadowed_names=base_rules.extra_shadowed_names,
+                disabled_rule_ids=merged,
+            )
+        else:
+            rule_set = base_rules
         source_violations = scan_source(expected_lean or doc_path, lean_source, rule_set=rule_set)
         violations.extend(source_violations)
         if status == "verified" and any(

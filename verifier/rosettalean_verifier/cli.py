@@ -100,6 +100,17 @@ def _read(path: str) -> str:
     return Path(path).read_text(encoding="utf-8")
 
 
+def _ruleset_from_args(args) -> RuleSet:
+    """Admission rules configured by the repository manifest (if one is found)."""
+    config = getattr(args, "config", None)
+    root = getattr(args, "root", ".")
+    try:
+        manifest = Manifest.load(config) if config else Manifest.find(root)
+    except (ManifestError, OSError):
+        return RuleSet()
+    return manifest.rule_set()
+
+
 def cmd_manifest(args) -> int:
     try:
         manifest = Manifest.load(args.config) if args.config else Manifest.find(args.root)
@@ -120,7 +131,7 @@ def cmd_manifest(args) -> int:
 
 
 def cmd_preflight(args) -> int:
-    rule_set = RuleSet()
+    rule_set = _ruleset_from_args(args)
     if args.diff:
         diff_text = _read(args.diff)
         root = Path(args.root)

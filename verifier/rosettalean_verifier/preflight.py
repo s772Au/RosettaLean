@@ -58,6 +58,48 @@ def _snippet_at(source: str, line: int) -> str:
     return ""
 
 
+def _scanner_cross_check(
+    file: str,
+    source: str,
+    rule_set: RuleSet,
+    tokenizer_violations: list[Violation],
+) -> list[Violation]:
+    """Compare the tokenizer analysis with an independent text scan.
+
+    The admission rules run on the token stream. If a lexer bug makes code
+    invisible (red-team P0: an unterminated interpolation swallowed an `axiom`),
+    every rule silently stops firing. The independent scanner in
+    :mod:`rosettalean_verifier.textscan` masks comments and literals with its own
+    state machine and reports hazardous words; any word it finds that the
+    tokenizer did not flag is a scanner disagreement and a hard rejection.
+    """
+    from .textscan import hazard_hits
+
+    reported_rules = {violation.rule for violation in tokenizer_violations}
+    disagreements: list[Violation] = []
+    disabled = frozenset(rule_set.disabled_rule_ids)
+    for hit in hazard_hits(source, disabled_rules=disabled):
+        if hit.rule in reported_rules:
+            continue
+        disagreements.append(
+            Violation(
+                rule="scanner_disagreement",
+                category="reliability",
+                severity="error",
+                message=(
+                    f"independent scanner found hazardous word {hit.word!r} at line {hit.line} "
+                    f"but the token-level rule {hit.rule!r} did not fire; the token stream is "
+                    "untrustworthy for this file"
+                ),
+                remediation=("Rewrite the construct so the file tokenizes normally. This is a "
+                             "fail-closed guard against lexer desynchronisation."),
+                file=file,
+                line=hit.line,
+                column=1,
+                snippet=_snippet_at(source, hit.line),
+            )
+        )
+    return disagreements
 def scan_tokens(
     tokens: Iterable[Token],
     *,
@@ -86,6 +128,7 @@ def scan_tokens(
         forbidden_attributes=rule_set.attribute_blocklist(),
         forbidden_import_prefixes=rule_set.import_blocklist(),
         shadowed_names=rule_set.shadow_blocklist(),
+        disabled_rules=frozenset(rule_set.disabled_rule_ids),
     ):
         violations.append(
             Violation(
@@ -98,6 +141,29 @@ def scan_tokens(
                 line=hazard.token.line,
                 column=hazard.token.col,
                 snippet=_snippet_at(source, hazard.token.line) or hazard.token.value,
+            )
+        )
+    # The lexer could not classify part of the file (unterminated interpolated
+    # string). Everything after that point is unscanned, so the file is rejected
+    # instead of being graded on the fragment that happened to tokenize.
+    for token in token_list:
+        if token.kind != "invalid":
+            continue
+        violations.append(
+            Violation(
+                rule="tokenizer_error",
+                category="reliability",
+                severity="error",
+                message=(
+                    "the Lean tokenizer cannot classify this source from here on "
+                    "(unterminated interpolated string); the tail of the file is unscanned"
+                ),
+                remediation=("Close the interpolated string. Unparsable source is rejected: a scanner "
+                             "that cannot see code must not admit it."),
+                file=file,
+                line=token.line,
+                column=token.col,
+                snippet=_snippet_at(source, token.line) or token.value[:120],
             )
         )
     return violations
@@ -114,6 +180,7 @@ def scan_source(
     rules = rule_set or RuleSet()
     tokens = tokenize(source, include_comments=False)
     violations = scan_tokens(tokens, file=file, source=source, rule_set=rules)
+    violations.extend(_scanner_cross_check(file, source, rules, violations))
     if start_line != 1:
         shifted = []
         for violation in violations:

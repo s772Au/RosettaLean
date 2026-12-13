@@ -207,10 +207,20 @@ class AdmissionPipeline:
         base_rules = self.ctx.rule_set
 
         def rules_for(path: str) -> RuleSet:
-            if path in open_sorry:
-                merged = tuple(dict.fromkeys(base_rules.disabled_rule_ids + ("sorry",)))
-                return RuleSet(rules=base_rules.rules, disabled_rule_ids=merged)
-            return base_rules
+            if path not in open_sorry:
+                return base_rules
+            # Only the sorry rule is relaxed for an open_sorry module; every other
+            # configured rule (including downstream [verifier] extras) still applies.
+            merged = tuple(dict.fromkeys(base_rules.disabled_rule_ids + ("sorry",)))
+            return RuleSet(
+                rules=base_rules.rules,
+                extra_forbidden_identifiers=base_rules.extra_forbidden_identifiers,
+                extra_forbidden_namespaces=base_rules.extra_forbidden_namespaces,
+                extra_forbidden_attributes=base_rules.extra_forbidden_attributes,
+                extra_forbidden_import_prefixes=base_rules.extra_forbidden_import_prefixes,
+                extra_shadowed_names=base_rules.extra_shadowed_names,
+                disabled_rule_ids=merged,
+            )
 
         if self.ctx.diff_text is not None:
             report = check_patches(
@@ -695,7 +705,7 @@ def run_admission(
         compiler_preference=compiler_preference,
         skip_compile=skip_compile,
         all_pairs=all_pairs,
-        rule_set=rule_set or RuleSet(),
+        rule_set=rule_set or manifest.rule_set(),
         attribution_check=attribution_check,
         compiler=compiler,
         require_kernel_types=require_kernel_types,

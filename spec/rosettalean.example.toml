@@ -75,6 +75,15 @@ cpu_limit = 2.0
 pids_limit = 256
 docker_image = "rosettalean/verifier:0.1.0"
 
+# v1.1 additive verifier extras (all default to []): extend or relax the
+# admission rule set per repository instead of patching the verifier.
+# forbidden_identifiers = ["myCheat"]
+# forbidden_namespaces = ["Evil"]
+# forbidden_attributes = ["myAttr"]
+# forbidden_import_prefixes = ["Unsafe"]
+# shadowed_names = ["myNat"]
+# disabled_rule_ids = ["resource_bomb_option"]
+
 [worker]
 poll_interval_seconds = 30
 poll_timeout_seconds = 900

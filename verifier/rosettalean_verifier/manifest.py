@@ -329,6 +329,30 @@ class Manifest:
     def worker_settings(self) -> dict[str, Any]:
         return dict(self.raw["worker"])
 
+    def rule_set(self):
+        """Build the admission RuleSet from the manifest.
+
+        The default rules are data; downstream repositories extend them through
+        the [verifier] table (forbidden identifiers/namespaces/attributes/imports,
+        shadowed names, disabled rule ids) without patching the verifier.
+        """
+        from .rules import RuleSet
+
+        settings = self.verifier_settings
+
+        def _tuple(key: str) -> tuple[str, ...]:
+            value = settings.get(key) or []
+            return tuple(str(item).strip() for item in value if str(item).strip())
+
+        return RuleSet(
+            extra_forbidden_identifiers=_tuple("forbidden_identifiers"),
+            extra_forbidden_namespaces=_tuple("forbidden_namespaces"),
+            extra_forbidden_attributes=_tuple("forbidden_attributes"),
+            extra_forbidden_import_prefixes=_tuple("forbidden_import_prefixes"),
+            extra_shadowed_names=_tuple("shadowed_names"),
+            disabled_rule_ids=_tuple("disabled_rule_ids"),
+        )
+
     def is_maintainer(self, handle: str) -> bool:
         lowered = handle.casefold().lstrip("@")
         return any(lowered == h.casefold().lstrip("@") for h in self.maintainer_handles)

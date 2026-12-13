@@ -88,10 +88,23 @@ def main() -> int:
         patches = parse_diff(diff_text)
         open_sorry = open_sorry_lean_paths(patches, loader=head_loader, manifest=manifest)
 
+        base_rules = manifest.rule_set()
+
         def rules_for(path: str) -> RuleSet:
-            if path in open_sorry:
-                return RuleSet(disabled_rule_ids=("sorry",))
-            return RuleSet()
+            if path not in open_sorry:
+                return base_rules
+            # Relax exactly one rule for an open_sorry module; downstream
+            # [verifier] extras and disabled ids stay in force.
+            merged = tuple(dict.fromkeys(base_rules.disabled_rule_ids + ("sorry",)))
+            return RuleSet(
+                rules=base_rules.rules,
+                extra_forbidden_identifiers=base_rules.extra_forbidden_identifiers,
+                extra_forbidden_namespaces=base_rules.extra_forbidden_namespaces,
+                extra_forbidden_attributes=base_rules.extra_forbidden_attributes,
+                extra_forbidden_import_prefixes=base_rules.extra_forbidden_import_prefixes,
+                extra_shadowed_names=base_rules.extra_shadowed_names,
+                disabled_rule_ids=merged,
+            )
 
         preflight = check_patches(patches, rule_set_for_path=rules_for, head_loader=head_loader)
         _stage("preflight", preflight.violations)
@@ -162,6 +175,8 @@ def main() -> int:
                 text = head_loader(path)
                 if text is not None:
                     lean_files.append((path, text))
+        base_rules = manifest.rule_set()
+
         def repo_rules(path: str) -> RuleSet:
             doc = path[: -len(".lean")] + ".md"
             text = head_loader(doc)
@@ -170,8 +185,17 @@ def main() -> int:
 
                 parsed = parse_frontmatter_text(text)
                 if parsed.ok and parsed.mapping.get("status") == "open_sorry":
-                    return RuleSet(disabled_rule_ids=("sorry",))
-            return RuleSet()
+                    merged = tuple(dict.fromkeys(base_rules.disabled_rule_ids + ("sorry",)))
+                    return RuleSet(
+                        rules=base_rules.rules,
+                        extra_forbidden_identifiers=base_rules.extra_forbidden_identifiers,
+                        extra_forbidden_namespaces=base_rules.extra_forbidden_namespaces,
+                        extra_forbidden_attributes=base_rules.extra_forbidden_attributes,
+                        extra_forbidden_import_prefixes=base_rules.extra_forbidden_import_prefixes,
+                        extra_shadowed_names=base_rules.extra_shadowed_names,
+                        disabled_rule_ids=merged,
+                    )
+            return base_rules
 
         preflight = check_files(lean_files, rule_set_for_path=repo_rules)
         _stage("preflight", preflight.violations)
