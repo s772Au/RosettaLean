@@ -106,6 +106,59 @@ def test_clean_sources_stay_quiet() -> None:
     assert rules_of(source) == set()
 
 
+RED2_CHAR_QUOTE_DESYNC = "def desync : String := s!\"{id '\"'}\"\n"
+
+
+def test_original_red2_char_literal_desync_keeps_following_code_visible() -> None:
+    # The exact P0 payload from the red-team report: a *terminated* valid
+    # interpolation containing a char literal whose value is a double quote.
+    # The old lexer treated that quote as a nested string and swallowed the tail.
+    source = (
+        "import Mathlib.Data.Nat.Prime.Basic\n\n"
+        + RED2_CHAR_QUOTE_DESYNC
+        + "\naxiom bogus : False\n\n"
+        + "theorem anything_goes : False := bogus\n"
+    )
+    tokens = tokenize(source, include_comments=False)
+    assert [token.value for token in tokens if token.kind == "char"] == ['\'"\'']  # '"'
+    assert not [token for token in tokens if token.kind == "invalid"]
+    rules = rules_of(source)
+    assert "axiom" in rules
+    assert "scanner_disagreement" not in rules
+    assert "anything_goes" in {declaration.name for declaration in parse_declarations(source)}
+    assert {"bogus", "anything_goes"} <= {declaration.name for declaration in audit_declarations(source)}
+
+
+def test_original_red2_pair_injection_is_detected() -> None:
+    # Variant 2: append the desync plus a hidden axiom/theorem to an already
+    # verified pair. The whole added tail must be visible to static rules and
+    # the kernel-audit target extraction, not only the unchanged base theorem.
+    source = (
+        "import Mathlib.Data.Nat.Prime.Basic\n\n"
+        "namespace OpenPolymath.RecheckVerified\n\n"
+        "theorem one_eq_one : 1 = 1 := rfl\n\n"
+        "end OpenPolymath.RecheckVerified\n\n"
+        "def desync2 : String := s!\"{id '\"'}\"\n"
+        "axiom hidden_evil : False\n"
+        "theorem hidden_false : False := hidden_evil\n"
+    )
+    tokens = tokenize(source, include_comments=False)
+    assert not [token for token in tokens if token.kind == "invalid"]
+    assert "axiom" in rules_of(source)
+    assert "hidden_false" in {declaration.name for declaration in parse_declarations(source)}
+    assert {"hidden_evil", "hidden_false"} <= {declaration.name for declaration in audit_declarations(source)}
+
+
+def test_benign_original_desync_expression_is_not_rejected() -> None:
+    assert rules_of(RED2_CHAR_QUOTE_DESYNC + "theorem ok : True := trivial\n") == set()
+
+
+def test_warning_suppression_after_original_desync_is_rejected() -> None:
+    source = RED2_CHAR_QUOTE_DESYNC + "set_option warn.sorry false\ntheorem t3 : False := by sorry\n"
+    rules = rules_of(source)
+    assert {"warning_suppression", "sorry"} <= rules
+
+
 # ---------------------------------------------------------------------------
 # Independent scanner cross-check
 # ---------------------------------------------------------------------------

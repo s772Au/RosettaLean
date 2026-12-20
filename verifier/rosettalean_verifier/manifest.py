@@ -114,7 +114,16 @@ def _apply_defaults(raw: dict[str, Any]) -> dict[str, Any]:
     collab.setdefault("verified_label", "status:verified")
     collab.setdefault("require_maintainer_for_protected_files", True)
     collab.setdefault("maintainer_handles", [])
-    collab.setdefault("protected_files", list(DEFAULT_PROTECTED_PATTERNS))
+    if "protected_files" not in collab:
+        collab["protected_files"] = list(DEFAULT_PROTECTED_PATTERNS)
+    else:
+        # spec/security.md §2.3: the built-in paths are always protected and
+        # collaboration.protected_files adds extra globs; an explicit list can
+        # never replace (weaken) the built-in set. Leave malformed values for
+        # schema validation to reject unchanged.
+        configured = collab["protected_files"]
+        if isinstance(configured, list) and configured and all(isinstance(pattern, str) for pattern in configured):
+            collab["protected_files"] = list(dict.fromkeys([*DEFAULT_PROTECTED_PATTERNS, *configured]))
     attribution = raw.setdefault("attribution", {})
     attribution.setdefault("weights", DEFAULT_WEIGHTS.as_dict())
     attribution.setdefault("max_proof_nodes", 250000)
