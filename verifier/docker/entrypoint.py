@@ -591,14 +591,46 @@ def main(argv: list[str]) -> int:
     def _remaining_timeout() -> float:
         return max(10.0, deadline - time.monotonic())
 
+    def build_imports() -> dict:
+        """Compile only repository modules. Lake build may refresh read-only
+        dependency traces on a cold runner even with all package oleans present.
+        Keep Lake's environment and write local oleans into the work tmpfs.
+        """
+        src_dirs = _lake_src_dirs(workdir)
+        lib = os.path.join(workdir, ".lake", "build", "lib", "lean")
+        os.makedirs(lib, exist_ok=True)
+        env["LEAN_PATH"] = os.pathsep.join(filter(None, [lib, env.get("LEAN_PATH")]))
+        combined = {"stdout": "", "stderr": "", "exit_code": 0, "duration_s": 0.0}
+        for module in local_imports:
+            source = _resolve_local_module(workdir, module, src_dirs)
+            if source is None:
+                combined["stderr"] += f"missing local import {module}\n"
+                combined["exit_code"] = 1
+                break
+            parts = module.split(".")
+            root = source
+            for _ in parts:
+                root = os.path.dirname(root)
+            output = os.path.join(lib, *parts) + ".olean"
+            os.makedirs(os.path.dirname(output), exist_ok=True)
+            command = ["lake", "env", "lean", "-R", root, "-o", output, source]
+            result = _run_lake(workdir, command, env, _remaining_timeout())
+            for key in ("stdout", "stderr"):
+                combined[key] += result[key] + "\n"
+            combined["duration_s"] += result["duration_s"]
+            if result["exit_code"] != 0:
+                combined["exit_code"] = result["exit_code"]
+                break
+        combined["file"] = "project imports: " + " ".join(local_imports)
+        return combined
+
     if mode == "extract":
         results = []
         ok = True
         allow_sorry = os.environ.get("ROSETTALEAN_ALLOW_SORRY_EXTRACT") == "1"
         build_sorry_warnings: list[str] = []
         if local_imports:
-            build_res = _run_lake(workdir, ["lake", "build", *local_imports], env, _remaining_timeout())
-            build_res["file"] = "lake build " + " ".join(local_imports)
+            build_res = build_imports()
             build_sorry_warnings = _scan_sorry([build_res])
             if build_res["exit_code"] != 0 or (build_sorry_warnings and not allow_sorry):
                 results.append(build_res)
@@ -652,8 +684,7 @@ def main(argv: list[str]) -> int:
     build_ok = True
     build_sorry_warnings = []
     if local_imports:
-        build_res = _run_lake(workdir, ["lake", "build", *local_imports], env, _remaining_timeout())
-        build_res["file"] = "lake build " + " ".join(local_imports)
+        build_res = build_imports()
         build_sorry_warnings = _scan_sorry([build_res])
         if build_res["exit_code"] != 0 or build_sorry_warnings:
             results.append(build_res)
