@@ -612,7 +612,7 @@ def test_entrypoint_builds_local_imports_before_compile_and_extract(tmp_path, mo
 
     def fake_run_lake(workdir, argv, env, timeout):
         calls.append(list(argv))
-        if argv[:2] == ["lake", "build"]:
+        if "-o" in argv:
             return {"exit_code": 0, "stdout": "", "stderr": "", "duration_s": 0.01}
         if "RosettaLeanAxiomCheck" in argv[-1]:
             return {"exit_code": 0, "stdout": "'t' does not depend on any axioms\n", "stderr": "", "duration_s": 0.01}
@@ -621,11 +621,13 @@ def test_entrypoint_builds_local_imports_before_compile_and_extract(tmp_path, mo
 
     monkeypatch.setattr(entrypoint, "_run_lake", fake_run_lake)
 
-    # 1. Compile mode runs `lake build theorems.seed.helper` before `lake env lean`.
+    # 1. Compile local dependencies directly, keeping the package cache read-only.
     monkeypatch.setenv("ROSETTALEAN_MODE", "compile")
     monkeypatch.setenv("ROSETTALEAN_AXIOM_TARGETS", json.dumps({"theorems/seed/target.lean": ["t"]}))
     assert entrypoint.main(["entrypoint", "theorems/seed/target.lean"]) == 0
-    assert calls[0] == ["lake", "build", "theorems.seed.helper"]
+    assert calls[0][:4] == ["lake", "env", "lean", "-R"]
+    assert Path(calls[0][-1]).relative_to(work_root / "repo").as_posix() == "theorems/seed/helper.lean"
+    assert Path(calls[0][-2]).relative_to(work_root / "repo").as_posix() == ".lake/build/lib/lean/theorems/seed/helper.olean"
     assert calls[1] == ["lake", "env", "lean", "theorems/seed/target.lean"]
     assert calls[2][:3] == ["lake", "env", "lean"] and "RosettaLeanAxiomCheck" in calls[2][3]
 
@@ -635,12 +637,14 @@ def test_entrypoint_builds_local_imports_before_compile_and_extract(tmp_path, mo
     monkeypatch.setenv("ROSETTALEAN_PROBES", json.dumps(["_probe.lean"]))
     monkeypatch.delenv("ROSETTALEAN_AXIOM_TARGETS", raising=False)
     assert entrypoint.main(["entrypoint"]) == 0
-    assert calls[0] == ["lake", "build", "theorems.seed.helper"]
+    assert calls[0][:4] == ["lake", "env", "lean", "-R"]
+    assert Path(calls[0][-1]).relative_to(work_root / "repo").as_posix() == "theorems/seed/helper.lean"
+    assert Path(calls[0][-2]).relative_to(work_root / "repo").as_posix() == ".lake/build/lib/lean/theorems/seed/helper.olean"
     assert calls[1] == ["lake", "env", "lean", "_probe.lean"]
 
     # 3. Compile mode fails closed if an imported module emits a sorry warning.
     def fake_run_lake_sorry(workdir, argv, env, timeout):
-        if argv[:2] == ["lake", "build"]:
+        if "-o" in argv:
             return {
                 "exit_code": 0,
                 "stdout": "warning: theorems/seed/helper.lean:1:0: declaration uses `sorry`\n",

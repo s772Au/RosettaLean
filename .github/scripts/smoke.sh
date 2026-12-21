@@ -5,7 +5,9 @@ trap 'rm -rf -- "$work"' EXIT
 cp spec/rosettalean.example.toml "$work/rosettalean.toml"
 cp lean_meta/lean-toolchain "$work/"
 printf 'name = "smoke"\n' > "$work/lakefile.toml"
-printf 'theorem smoke : True := by trivial\n' > "$work/Smoke.lean"
+mkdir "$work/Local"
+printf 'theorem helper : True := by trivial\n' > "$work/Local/Helper.lean"
+printf 'import Local.Helper\ntheorem smoke : True := helper\n' > "$work/Smoke.lean"
 # The Action writes reports as the runner. The verifier reads as UID 1000.
 chmod 755 "$work"
 docker run --rm --user "$(id -u):$(id -g)" --network=none -v "$work:/github/workspace" rosettalean/action:0.1.0
