@@ -182,12 +182,12 @@ class _Scanner:
                 h = 0
                 while k + 1 + h < self.n and t[k + 1 + h] == "#":
                     h += 1
-                if h == prefix_hashes:
-                    return k + 1 + h
+                if h >= prefix_hashes:
+                    return k + 1 + prefix_hashes
                 k += 1
                 continue
             k += 1
-        return self.n
+        return -1  # A literal began but never closed.
 
     def try_char(self) -> int | None:
         t = self.text
@@ -459,10 +459,9 @@ def _tokenize_interpolated(sc: _Scanner, prefix_end: int) -> list[Token]:
         if ch == "\n":
             pass
         i += 1
-    # unterminated
+    # The literal may end immediately after a closed interpolation expression.
     chunk = t[chunk_start : sc.n]
-    if chunk:
-        tokens.append(Token("str", chunk, start_line, start_col, chunk_start + sc.pos_offset, sc.n + sc.pos_offset))
+    tokens.append(Token("invalid", chunk, start_line, start_col, chunk_start + sc.pos_offset, sc.n + sc.pos_offset))
     sc.i = sc.n
     sc.advance_newlines(chunk_start, sc.n)
     return tokens
@@ -526,8 +525,11 @@ def tokenize(
 
         s_end = sc.try_string()
         if s_end is not None:
+            invalid = s_end < 0
+            if invalid:
+                s_end = text_len
             raw = text[i:s_end]
-            tok = sc.emit("str", raw, i, start_line, start_col)
+            tok = sc.emit("invalid" if invalid else "str", raw, i, start_line, start_col)
             sc.i = s_end
             sc.advance_newlines(i, s_end)
             tokens.append(tok)

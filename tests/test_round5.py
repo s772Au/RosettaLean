@@ -339,3 +339,10 @@ def test_action_static_admission_enforces_manifest_extras(tmp_path: Path) -> Non
     report = json.loads((report_dir / "static-admission.json").read_text(encoding="utf-8"))
     assert report["ok"] is False
     assert "custom_identifier_myCheat" in {violation["rule"] for violation in report["violations"]}
+
+
+def test_unterminated_plain_raw_and_interpolated_tails() -> None:
+    for literal in ('"unfinished', 'r##"unfinished"#', 's!"text', 's!"{1}'):
+        assert "tokenizer_error" in rules_of("def x := " + literal)
+    for literal in ('"ok"', 'r##"ok"##', 's!"{1}"'):
+        assert "tokenizer_error" not in rules_of("def x := " + literal)

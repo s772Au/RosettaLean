@@ -42,7 +42,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install elan
         run: |
-          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o /tmp/elan-init.sh
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/v4.5.0/elan-init.sh -o /tmp/elan-init.sh
+          echo "a620ff1641616222c8d37c54845492004bb84d6877cdbc944dd65c1aa685bf53  /tmp/elan-init.sh" | sha256sum -c -
           sh /tmp/elan-init.sh -y --default-toolchain "$(cat lean_meta/lean-toolchain)"
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
       - name: Build RosettaLeanMeta
@@ -63,3 +64,21 @@ jobs:
         run: python -m pip install -e ".[dev]"
       - name: Run action script tests
         run: pytest tests/test_action.py -q
+
+  containers:
+    name: Container builds and offline Lean smoke test
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install the packaged CLI
+        run: python -m pip install .
+      - name: Build both containers
+        run: |
+          docker build -f action/Dockerfile -t rosettalean/action:0.1.0 .
+          docker build -f verifier/Dockerfile -t rosettalean/verifier:0.1.0 .
+      - name: Exercise the static container and network-denied verifier
+        run: bash .github/scripts/smoke.sh

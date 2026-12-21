@@ -156,7 +156,7 @@ def scan_tokens(
                 severity="error",
                 message=(
                     "the Lean tokenizer cannot classify this source from here on "
-                    "(unterminated interpolated string); the tail of the file is unscanned"
+                    "(unterminated string); the tail of the file is unscanned"
                 ),
                 remediation=("Close the interpolated string. Unparsable source is rejected: a scanner "
                              "that cannot see code must not admit it."),

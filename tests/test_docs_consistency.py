@@ -148,9 +148,6 @@ def test_documented_cli_commands_exist() -> None:
     assert not problems, "documented CLI surface drifted:\n  " + "\n  ".join(sorted(set(problems)))
 
 
-FULL_SUITE_FLOOR = 100
-
-
 def test_published_test_counts_match_reality(request) -> None:
     """The count is published in README.md and tests/README.md; keep it honest.
 
@@ -159,7 +156,11 @@ def test_published_test_counts_match_reality(request) -> None:
     (`-k`, a single file, ...) cannot know the repository-wide total and skip.
     """
     collected = len(request.session.items)
-    if collected < FULL_SUITE_FLOOR:
+    config = request.config
+    targets = {Path(str(arg)).resolve() for arg in config.args}
+    if (targets not in ({ROOT}, {ROOT / "tests"}) or config.option.keyword
+            or config.option.markexpr or config.getoption("lf", False) or config.getoption("deselect")
+            or config.getoption("ignore") or config.getoption("ignore_glob")):
         pytest.skip("filtered subset run; the repository-wide count is unavailable")
     claimed: dict[str, list[int]] = {}
     for name in ("README.md", "tests/README.md"):

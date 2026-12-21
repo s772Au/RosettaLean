@@ -140,7 +140,6 @@ def pr_author() -> str:
 
 
 def emit_annotations(report: dict[str, Any]) -> None:
-    script = os.environ.get("GITHUB_ACTION_SCRIPT", "")
     for stage in report.get("stages", []):
         for violation in stage.get("violations", []):
             annotation(violation)

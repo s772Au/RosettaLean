@@ -5,7 +5,7 @@ Docker and without a Lean toolchain** (the Lean build test skips itself when `la
 is absent).
 
 ```bash
-pytest -q                 # 478 tests (the Lean build test skips without a toolchain); ~6min on a loaded Windows host
+pytest -q                 # 482 tests (Lean and symlink checks require platform support); ~6min on a loaded Windows host
 pytest tests/test_preflight.py -q -k forbidden
 ```
 

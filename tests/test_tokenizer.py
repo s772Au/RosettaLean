@@ -103,4 +103,5 @@ def test_strip_comments_preserves_line_numbers() -> None:
 def test_unterminated_string_does_not_break_lexer() -> None:
     tokens = tokenize('def s := "unterminated sorry')
     assert tokens[-1].kind == "eof"
-    assert any(token.kind == "str" for token in tokens)
+    assert tokens[-2].kind == "invalid"
+    assert tokens[-2].value == '"unterminated sorry'

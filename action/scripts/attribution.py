@@ -772,4 +772,11 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except Exception as exc:
+        write_json("attribution.json", {
+            "ok": False, "stage": "attribution",
+            "violations": [{"rule": "attribution_error", "message": type(exc).__name__}],
+        })
+        raise

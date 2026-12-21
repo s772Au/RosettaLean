@@ -78,7 +78,7 @@ def pair_paths_from_lean(lean_path: str) -> PairPaths:
         raise ValueError(f"not a Lean file: {lean_path!r}")
     stem = normalized[: -len(".lean")]
     parts = stem.split("/")
-    if len(parts) < 3:
+    if len(parts) != 3 or any(part in {"", ".", ".."} for part in parts):
         raise ValueError(f"paired files must live under <root>/<domain>/<name>.lean, got {lean_path!r}")
     domain = parts[-2]
     name = parts[-1]
@@ -325,6 +325,14 @@ def check_repository(root: str | Path, manifest: Manifest, *, loader: FileLoader
     root_path = Path(root)
     report = PairReport()
     pairs = discover_pairs(root_path, manifest.theorems_root)
+    discovered = {pair.lean_path for pair in pairs}
+    for file in sorted((root_path / manifest.theorems_root).rglob("*.lean")):
+        rel = file.relative_to(root_path).as_posix()
+        if rel not in discovered:
+            report.violations.append(_v(
+                "pair_layout", f"invalid pair path {rel!r}",
+                "Place the module at <root>/<domain>/<name>.lean.", rel,
+            ))
 
     def default_loader(rel: str) -> str | None:
         candidate = root_path / rel

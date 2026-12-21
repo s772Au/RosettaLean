@@ -71,7 +71,7 @@ interface. Changes require a protocol major-version bump.
 
 ## Versioning
 
-Field `schema_version` is `"1.0"`. Any breaking change bumps the major version; tooling
+The manifest uses `schema_version = "1.0"`. Paired frontmatter uses the integer `schema_version: 1`. Any breaking change bumps the major version; tooling
 MUST refuse manifests whose major version it does not implement. Additive, optional fields
 are permitted within a major version and are listed here when introduced.
 

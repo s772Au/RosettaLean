@@ -482,3 +482,17 @@ def test_check_pr_counts_unique_changed_pairs(tmp_path) -> None:
         manifest=manifest,
     )
     assert doc_only_report.pairs_checked == 1
+
+
+def test_custom_root_and_malformed_layout(repo) -> None:
+    root, _ = repo
+    (root / "theorems").rename(root / "thms")
+    config = root / "rosettalean.toml"
+    config.write_text(manifest_text().replace('theorems_root = "theorems"', 'theorems_root = "thms"'), encoding="utf-8")
+    manifest = Manifest.load(config)
+    md = root / DOC_PATH.replace("theorems/", "thms/")
+    md.write_text(md.read_text(encoding="utf-8").replace(LEAN_PATH, LEAN_PATH.replace("theorems/", "thms/")), encoding="utf-8")
+    report = check_repository(root, manifest)
+    assert report.ok and report.pairs_checked == 1, report.violations
+    (root / "thms/flat.lean").write_text(LEAN_MODULE_PROVED, encoding="utf-8")
+    assert [v.rule for v in check_repository(root, manifest).violations] == ["pair_layout"]

@@ -45,6 +45,7 @@ def test_lakefile_declares_the_library() -> None:
 
 @pytest.mark.skipif(shutil.which("lake") is None, reason="Lean toolchain not installed")
 def test_lean_package_builds_in_an_isolated_copy(tmp_path) -> None:
+    had_cache = (LEAN_META / ".lake").exists()
     work = tmp_path / "lean_meta"
     shutil.copytree(
         LEAN_META,
@@ -62,4 +63,4 @@ def test_lean_package_builds_in_an_isolated_copy(tmp_path) -> None:
     )
     assert process.returncode == 0, process.stdout[-4000:] + process.stderr[-4000:]
     # The source checkout must stay clean: build artifacts only in the temp copy.
-    assert not (LEAN_META / ".lake").exists()
+    assert (LEAN_META / ".lake").exists() == had_cache

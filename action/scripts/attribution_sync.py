@@ -184,7 +184,37 @@ def _ordered_frontmatter(
     updated["contributors"] = contributors
     ordered = {key: value for key, value in updated.items() if key != "joint_attribution"}
     ordered["joint_attribution"] = joint
-    return render_document(ordered, body)
+    return render_document(ordered, refresh_attribution_table(body, contributors, joint))
+
+
+def refresh_attribution_table(body: str, contributors: list[dict[str, Any]], joint: str) -> str:
+    """Keep the optional three-column Markdown table in sync with frontmatter."""
+    begin = "<!-- rosettalean:attribution:begin -->"
+    end = "<!-- rosettalean:attribution:end -->"
+    before, marker, rest = body.partition(begin)
+    if not marker:
+        return body
+    block, closing, after = rest.partition(end)
+    if not closing or begin in rest or end in after:
+        raise ValueError("ambiguous attribution markers")
+    lines = block.splitlines(keepends=True)
+    if len(lines) < 3 or lines[1].strip() != "| Order | Contributor | Score |":
+        return body  # Other templates may use the same markers.
+    stop = 3
+    while stop < len(lines) and lines[stop].startswith("|"):
+        stop += 1
+
+    def cell(value: str) -> str:
+        return " ".join(value.splitlines()).replace("|", "&#124;")
+
+    rows = []
+    for rank, item in enumerate(contributors, 1):
+        name = cell(item["name"])
+        if item.get("handle"):
+            name += " (@" + cell(item["handle"]).lstrip("@") + ")"
+        rows.append(f"| {rank} | {name} | {item['score']} |\n")
+    rows.append(f"| — | **{cell(joint)}** (joint attribution, always last) | — |\n")
+    return before + marker + "".join(lines[:3] + rows + lines[stop:]) + closing + after
 
 
 def _extract_pair_dag(

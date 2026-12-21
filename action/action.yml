@@ -1,6 +1,6 @@
 name: RosettaLean
 description: >-
-  Contract v1.0 GitHub Action: network-denied admission for zero-server
+  Contract v1.1 GitHub Action: network-denied admission for zero-server
   mathematics repositories (mode "verify") plus the GitHub-native collaboration
   modes: referee `/claim` and `/release` leases ("claim"), scheduled lease
   garbage collection ("claim-gc") and post-merge attribution regeneration

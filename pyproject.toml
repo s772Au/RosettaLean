@@ -10,7 +10,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "Apache-2.0" }
 authors = [{ name = "The RosettaLean Authors" }]
-keywords = ["lean4", "mathlib", "formalization", "dependecy-graph", "attribution", "github-native"]
+keywords = ["lean4", "mathlib", "formalization", "dependency-graph", "attribution", "github-native"]
 classifiers = [
   "License :: OSI Approved :: Apache Software License",
   "Programming Language :: Python :: 3",
@@ -34,8 +34,8 @@ rosettalean-translate = "rosettalean_translator.cli:main"
 rosettalean-meta = "rosettalean_meta.cli:main"
 
 [project.urls]
-Homepage = "https://github.com/rosettalean/rosettalean"
-Specification = "https://github.com/rosettalean/rosettalean/tree/main/spec"
+Homepage = "https://github.com/s772Au/RosettaLean"
+Specification = "https://github.com/s772Au/RosettaLean/tree/main/spec"
 
 [tool.setuptools]
 package-dir = { "" = "." }

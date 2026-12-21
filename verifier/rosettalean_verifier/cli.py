@@ -49,7 +49,6 @@ def build_parser() -> argparse.ArgumentParser:
     preflight.add_argument("--diff", default=None, help="unified diff file ('-' for stdin)")
     preflight.add_argument("--root", default=".", help="repository root for diff-relative head files")
     preflight.add_argument("--json", action="store_true")
-    preflight.add_argument("--allow-private-helper", action="store_true", help=argparse.SUPPRESS)
 
     pairs = sub.add_parser("pairs", help="check paired .lean/.md conformance for a repository")
     pairs.add_argument("--root", default=".")
@@ -276,6 +275,11 @@ def cmd_schema(args) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Redirected Windows streams may use a legacy code page. Preserve the
+    # verdict and escape only characters that the output encoding cannot carry.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure") and getattr(stream, "errors", None) == "strict":
+            stream.reconfigure(errors="backslashreplace")
     parser = build_parser()
     args = parser.parse_args(argv)
     handlers = {

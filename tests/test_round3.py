@@ -549,8 +549,8 @@ def test_entrypoint_discovers_transitive_local_imports_and_ignores_comments(tmp_
 
 def test_entrypoint_prepare_packages_writable_build_copies_ro_build(tmp_path, monkeypatch) -> None:
     entrypoint = _entrypoint_module()
+    # This test covers build copy permissions independently of package linking.
     packages = tmp_path / "deps_packages"
-    packages.mkdir()
     build = tmp_path / "deps_build"
     (build / "lib" / "lean").mkdir(parents=True)
     olean = build / "lib" / "lean" / "Foo.olean"
@@ -887,3 +887,21 @@ def test_base_dag_for_rsi_rejects_symlink_in_base_tree(tmp_path, monkeypatch) ->
     assert status == "verified"
     assert dag is None
     assert any("symbolic link" in w for w in report["warnings"])
+
+
+def test_entrypoint_links_package_cache(tmp_path, monkeypatch) -> None:
+    entrypoint = _entrypoint_module()
+    packages = tmp_path / "packages"
+    packages.mkdir()
+    monkeypatch.setattr(entrypoint, "PACKAGES_DIR", str(packages))
+    monkeypatch.setattr(entrypoint, "BUILD_DIR", str(tmp_path / "absent"))
+    work = tmp_path / "work"
+    try:
+        entrypoint._prepare_packages(str(work), need_writable_build=True)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:
+            import pytest
+            pytest.skip("Windows account lacks symlink privilege; exercised on Linux")
+        raise
+    link = work / ".lake" / "packages"
+    assert link.is_symlink() and link.samefile(packages)

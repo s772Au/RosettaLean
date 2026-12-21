@@ -28,7 +28,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: rosettalean/rosettalean/action@v1
+      - uses: s772Au/RosettaLean/action@<reviewed-40-character-commit-sha>
         with:
           mode: verify
           config: rosettalean.toml
@@ -68,7 +68,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: rosettalean/rosettalean/action@v1
+      - uses: s772Au/RosettaLean/action@<reviewed-40-character-commit-sha>
         with:
           mode: claim
           token: ${{ github.token }}
@@ -109,7 +109,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: rosettalean/rosettalean/action@v1
+      - uses: s772Au/RosettaLean/action@<reviewed-40-character-commit-sha>
         with:
           mode: claim-gc
 ```
@@ -140,7 +140,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0            # git blame needs the full history
-      - uses: rosettalean/rosettalean/action@v1
+      - uses: s772Au/RosettaLean/action@<reviewed-40-character-commit-sha>
         with:
           mode: attribution-sync
           base-ref: ${{ github.event.before }}
@@ -234,6 +234,7 @@ docker build -f action/Dockerfile -t rosettalean/action:0.1.0 .
 docker run --rm -e GITHUB_WORKSPACE=/github/workspace -v "$PWD:/github/workspace" rosettalean/action:0.1.0
 ```
 
+Set `IS_PR=true`, `BASE_SHA` and `HEAD_SHA` with both commits present to check a PR.
 The container variant runs the static, pair and attribution stages only. Use the
 composite action with `sandbox: docker` when the kernel check must run in the
 network-denied container.
@@ -256,7 +257,7 @@ network-denied container.
 ## Round-3 runtime close-out
 
 * The Docker image is built with the repository root as context:
-  docker build -f ACTION_PATH/../verifier/Dockerfile ... ACTION_PATH/...
+  `docker build -f verifier/Dockerfile -t rosettalean/verifier:0.1.0 .`
   so lean_meta/ can be copied and prebuilt into the image.
 * Host elan installation downloads the pinned v4.5.0 elan-init.sh and verifies its
   SHA256 (sha256sum or shasum fallback), matching verifier/Dockerfile.

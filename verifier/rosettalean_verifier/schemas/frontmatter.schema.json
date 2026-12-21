@@ -27,7 +27,7 @@
     "domain": { "type": "string", "pattern": "^[a-z0-9_]+$" },
     "lean_file": {
       "type": "string",
-      "pattern": "^(?:theorems|\\.\\.)/[^/]+/[^/]+\\.lean$",
+      "pattern": "^(?!\\.{1,2}/)[^/\\\\]+/(?!\\.{1,2}/)[^/\\\\]+/[^/\\\\]+\\.lean$",
       "description": "Path to the paired .lean file, relative to the repository root."
     },
     "status": { "type": "string", "enum": ["open_sorry", "verified"] },

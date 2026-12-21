@@ -17,7 +17,7 @@ rosettalean-cli run --issue 42
 
 Search order: `--config` → `ROSETTALEAN_WORKER_CONFIG` → `./.rosettalean/worker.toml`
 → `%APPDATA%/rosettalean/worker.toml` (Windows) or `~/.config/rosettalean/worker.toml`.
-The file is written with owner-only permissions and is git-ignored by the repository
+The worker creates the file with owner-only access (POSIX 0600 or a Windows user ACL). The file is local and is git-ignored by the repository
 template. `WorkerConfig.redacted()` is the only representation that may be printed or
 logged; the raw token is never rendered.
 
