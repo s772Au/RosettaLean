@@ -55,7 +55,7 @@ contribution scoring interact.
 
 ```bash
 python -m pip install -e ".[dev]"
-pytest                                  # 482 tests (Lean and symlink checks require platform support)
+pytest                                  # 483 tests (Lean and symlink checks require platform support)
 ```
 
 Use Linux or WSL2 with Docker for kernel checks. Windows supports the Python
@@ -241,7 +241,7 @@ the trajectory hash that links the proof to its generation evidence.
 ## Development
 
 ```bash
-pytest -q                 # 482 tests (Lean and symlink checks require platform support); no network, no Docker
+pytest -q                 # 483 tests (Lean and symlink checks require platform support); no network, no Docker
 cd lean_meta && lake build  # Lean 4.36.0 extractor build (verified under WSL2)
 docker build -f verifier/Dockerfile -t rosettalean/verifier:0.1.0 .
 ```

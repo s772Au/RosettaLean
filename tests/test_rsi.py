@@ -713,3 +713,15 @@ def test_conjecture_rsi_label_enforces_cross_branch_bridge() -> None:
     assert two_domain.ok is True
     assert two_domain.details["gates"]["cross_branch_bridge"]["status"] == "passed"
 
+
+
+def test_source_preview_distinguishes_unchanged_imports_from_proposals():
+    dag = trivial_dag()
+    mid = "Proj.number_theory.mid"
+    dag["generator"]["backend"] = "source-heuristic"
+    assert not evaluate_rsi(dag, trivial_identity_policy="reject").ok
+    result = evaluate_rsi(dag, trivial_identity_policy="reject", unchanged_source_dependencies={mid})
+    assert result.ok
+    assert result.details["gates"]["trivial_identity"]["unchanged_source_dependencies"] == [mid]
+    dag["generator"]["backend"] = "lean-meta"
+    assert not evaluate_rsi(dag, trivial_identity_policy="reject", unchanged_source_dependencies={mid}).ok

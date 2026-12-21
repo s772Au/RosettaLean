@@ -472,6 +472,31 @@ def _base_dag_for_rsi(
         shutil.rmtree(scratch, ignore_errors=True)
 
 
+def _verified_imports(dag: dict, lean_targets: list[str]) -> set[str]:
+    """Identify byte-identical verified imports for a source-only preview."""
+    if dag.get("generator", {}).get("backend") != "source-heuristic":
+        return set()
+    verified = {}
+    result = set()
+    for node in dag["nodes"]:
+        if node.get("layer") != "project" or node.get("is_root"):
+            continue
+        path = _module_lean_path(node.get("module"))
+        if not path or path in lean_targets:
+            continue
+        if path not in verified:
+            original = base_loader(path)
+            doc = base_loader(path[:-5] + ".md")
+            parsed = parse_frontmatter_text(doc) if doc else None
+            verified[path] = bool(
+                original and original == head_loader(path) and parsed and parsed.ok
+                and parsed.mapping.get("status") == "verified"
+            )
+        if verified[path]:
+            result.add(node["id"])
+    return result
+
+
 def main() -> int:
     manifest = load_manifest()
     author = pr_author() or "unknown"
@@ -634,6 +659,7 @@ def main() -> int:
             anchors=anchors,
             applies_to_labels=manifest.rsi_applies_to_labels,
             labels=_event_labels(),
+            unchanged_source_dependencies=_verified_imports(dag, lean_targets),
         )
     except RsiError as exc:
         report["rsi"] = {

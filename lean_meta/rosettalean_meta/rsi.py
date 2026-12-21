@@ -592,6 +592,7 @@ def evaluate_rsi(
     target_ids: Iterable[str] | None = None,
     applies_to_labels: Iterable[str] | None = None,
     labels: Iterable[str] | None = None,
+    unchanged_source_dependencies: Iterable[str] = (),
 ) -> RsiReport:
     """Evaluate every RSI gate for one DAG and return a structured report.
 
@@ -820,7 +821,18 @@ def evaluate_rsi(
 
     # -- trivial identities -------------------------------------------------
     trivial_ids = trivial_identities(dag)
+    # A short tactic in an already verified import (e.g. "by ring") says
+    # nothing about the size of the elaborated proof. Keep the full graph
+    # for scoring and all other gates. Never exempt the proposed roots.
+    unchanged = set(unchanged_source_dependencies)
+    inherited = []
+    if dag.get("generator", {}).get("backend") == "source-heuristic":
+        roots = {node["id"] for node in dag["nodes"] if node.get("is_root")}
+        roots.add(dag.get("target", {}).get("name"))
+        inherited = sorted((set(trivial_ids) & unchanged) - roots)
+        trivial_ids = sorted(set(trivial_ids) - set(inherited))
     trivial: dict[str, Any] = {
+        "unchanged_source_dependencies": inherited,
         "status": "passed",
         "policy": policy,
         "node_ids": trivial_ids,
