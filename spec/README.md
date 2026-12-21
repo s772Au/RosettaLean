@@ -47,6 +47,16 @@ interface. Changes require a protocol major-version bump.
 5. **CLI subcommands.** The worker CLI implements `init`, `run`,
    `verify-local`, `translate` and `status`; downstream documentation targets
    exactly this surface.
+6. **Verifier rule extensions** (additive in v1.1). The optional `[verifier]`
+   table carries `forbidden_identifiers`, `forbidden_namespaces`,
+   `forbidden_attributes`, `forbidden_import_prefixes`, `shadowed_names` and
+   `disabled_rule_ids` (all default `[]`). They extend/relax the built-in
+   admission rule set without patching the verifier, and are applied by
+   `rosettalean-verify preflight`, `rosettalean-verify pr`, the paired-file
+   check and the Action. A rule that the token stream cannot see is never
+   accepted: an unterminated interpolated string produces `tokenizer_error`,
+   and a disagreement with the independent text scanner produces
+   `scanner_disagreement`.
 
 ## Conformance levels
 
@@ -61,7 +71,7 @@ interface. Changes require a protocol major-version bump.
 
 ## Versioning
 
-Field `schema_version` is `"1.0"`. Any breaking change bumps the major version; tooling
+The manifest uses `schema_version = "1.0"`. Paired frontmatter uses the integer `schema_version: 1`. Any breaking change bumps the major version; tooling
 MUST refuse manifests whose major version it does not implement. Additive, optional fields
 are permitted within a major version and are listed here when introduced.
 

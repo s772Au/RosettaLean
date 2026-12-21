@@ -78,7 +78,7 @@ def pair_paths_from_lean(lean_path: str) -> PairPaths:
         raise ValueError(f"not a Lean file: {lean_path!r}")
     stem = normalized[: -len(".lean")]
     parts = stem.split("/")
-    if len(parts) < 3:
+    if len(parts) != 3 or any(part in {"", ".", ".."} for part in parts):
         raise ValueError(f"paired files must live under <root>/<domain>/<name>.lean, got {lean_path!r}")
     domain = parts[-2]
     name = parts[-1]
@@ -272,8 +272,20 @@ def check_document(
         # P1-07: an `open_sorry` module is *allowed* to contain a sorry while the
         # proof is being written; every dangerous rule (sorryAx, axiom, native_decide,
         # IO, unsafe...) still applies. A `verified` module allows nothing.
-        disabled = ("sorry",) if status == "open_sorry" else ()
-        rule_set = RuleSet(disabled_rule_ids=disabled)
+        base_rules = manifest.rule_set()
+        if status == "open_sorry":
+            merged = tuple(dict.fromkeys(base_rules.disabled_rule_ids + ("sorry",)))
+            rule_set = RuleSet(
+                rules=base_rules.rules,
+                extra_forbidden_identifiers=base_rules.extra_forbidden_identifiers,
+                extra_forbidden_namespaces=base_rules.extra_forbidden_namespaces,
+                extra_forbidden_attributes=base_rules.extra_forbidden_attributes,
+                extra_forbidden_import_prefixes=base_rules.extra_forbidden_import_prefixes,
+                extra_shadowed_names=base_rules.extra_shadowed_names,
+                disabled_rule_ids=merged,
+            )
+        else:
+            rule_set = base_rules
         source_violations = scan_source(expected_lean or doc_path, lean_source, rule_set=rule_set)
         violations.extend(source_violations)
         if status == "verified" and any(
@@ -313,6 +325,14 @@ def check_repository(root: str | Path, manifest: Manifest, *, loader: FileLoader
     root_path = Path(root)
     report = PairReport()
     pairs = discover_pairs(root_path, manifest.theorems_root)
+    discovered = {pair.lean_path for pair in pairs}
+    for file in sorted((root_path / manifest.theorems_root).rglob("*.lean")):
+        rel = file.relative_to(root_path).as_posix()
+        if rel not in discovered:
+            report.violations.append(_v(
+                "pair_layout", f"invalid pair path {rel!r}",
+                "Place the module at <root>/<domain>/<name>.lean.", rel,
+            ))
 
     def default_loader(rel: str) -> str | None:
         candidate = root_path / rel
@@ -409,6 +429,12 @@ def check_pr(
     lean_changed, docs_changed = changed_pairs(patches)
     lean_set = set(lean_changed)
     doc_set = set(docs_changed)
+    checked_pairs: set[str] = set()
+
+    def _record_pair(stem: str) -> None:
+        if stem not in checked_pairs:
+            checked_pairs.add(stem)
+            report.pairs_checked += 1
 
     seen_lean: set[str] = set()
     for patch in changed_lean_files(patches):
@@ -445,6 +471,7 @@ def check_pr(
                 )
             )
             continue
+        _record_pair(norm[: -len(".lean")])
         if pair.doc_path not in doc_set:
             report.violations.append(
                 _v(
@@ -462,7 +489,9 @@ def check_pr(
         if doc in seen_docs:
             continue
         seen_docs.add(doc)
-        lean_peer = doc[: -len(".md")] + ".lean"
+        stem = doc[: -len(".md")]
+        _record_pair(stem)
+        lean_peer = stem + ".lean"
         if lean_peer not in lean_set:
             report.violations.append(
                 _v(

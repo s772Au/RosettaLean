@@ -1768,3 +1768,24 @@ def test_sbom_repair_candidates_flags_nested_infrastructure_count(tmp_path, monk
 
     candidates = sync._sbom_repair_candidates(manifest, already_synced=set())
     assert candidates == [nested_path]
+
+
+def test_attribution_table_refresh_preserves_prose(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "action/scripts"))
+    from attribution_sync import refresh_attribution_table
+
+    body = """Before
+<!-- rosettalean:attribution:begin -->
+| Order | Contributor | Score |
+|:-----:|-------------|------:|
+| 1 | stale | 20 |
+
+Notes
+<!-- rosettalean:attribution:end -->
+After"""
+    contributors = [{"name": "A|B", "handle": "bot", "score": 100.0}]
+    updated = refresh_attribution_table(body, contributors, "Group")
+    assert "| 1 | A&#124;B (@bot) | 100.0 |" in updated and "stale" not in updated
+    assert "**Group**" in updated and "Notes" in updated and updated.endswith("After")
+    assert refresh_attribution_table(updated, contributors, "Group") == updated
+    assert refresh_attribution_table("plain", contributors, "Group") == "plain"

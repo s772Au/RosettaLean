@@ -49,7 +49,6 @@ def build_parser() -> argparse.ArgumentParser:
     preflight.add_argument("--diff", default=None, help="unified diff file ('-' for stdin)")
     preflight.add_argument("--root", default=".", help="repository root for diff-relative head files")
     preflight.add_argument("--json", action="store_true")
-    preflight.add_argument("--allow-private-helper", action="store_true", help=argparse.SUPPRESS)
 
     pairs = sub.add_parser("pairs", help="check paired .lean/.md conformance for a repository")
     pairs.add_argument("--root", default=".")
@@ -100,6 +99,17 @@ def _read(path: str) -> str:
     return Path(path).read_text(encoding="utf-8")
 
 
+def _ruleset_from_args(args) -> RuleSet:
+    """Admission rules configured by the repository manifest (if one is found)."""
+    config = getattr(args, "config", None)
+    root = getattr(args, "root", ".")
+    try:
+        manifest = Manifest.load(config) if config else Manifest.find(root)
+    except (ManifestError, OSError):
+        return RuleSet()
+    return manifest.rule_set()
+
+
 def cmd_manifest(args) -> int:
     try:
         manifest = Manifest.load(args.config) if args.config else Manifest.find(args.root)
@@ -120,7 +130,7 @@ def cmd_manifest(args) -> int:
 
 
 def cmd_preflight(args) -> int:
-    rule_set = RuleSet()
+    rule_set = _ruleset_from_args(args)
     if args.diff:
         diff_text = _read(args.diff)
         root = Path(args.root)
@@ -265,6 +275,11 @@ def cmd_schema(args) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Redirected Windows streams may use a legacy code page. Preserve the
+    # verdict and escape only characters that the output encoding cannot carry.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure") and getattr(stream, "errors", None) == "strict":
+            stream.reconfigure(errors="backslashreplace")
     parser = build_parser()
     args = parser.parse_args(argv)
     handlers = {

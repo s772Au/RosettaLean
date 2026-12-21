@@ -128,6 +128,10 @@ extra score. Trivial wrappers (proof AST <= 5, no project dependency, statement
   `reject` turns them into a gate violation.
 
 The Action runs `evaluate_rsi` in verify mode and fails on any gate violation.
+For source-only previews, a short tactic in an unchanged, previously verified
+import is reported separately. Its token count cannot establish the size of its
+Lean proof. The check still applies to proposed roots and changed modules.
+The Lean backend always checks the complete DAG.
 
 ## CLI
 

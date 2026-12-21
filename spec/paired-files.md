@@ -78,7 +78,7 @@ verified state).
 
 ## Contributor ordering (authoritative)
 
-The attribution engine (see `lean_meta/analysis`) computes a score per contributor from the
+The attribution engine (see `lean_meta/rosettalean_meta/`) computes a score per contributor from the
 Proof DAG and the git history, then the pair writer sorts:
 
 1. contributors by **descending score**,

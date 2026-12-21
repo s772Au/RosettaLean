@@ -1,20 +1,20 @@
-# Root-context build for verifier/Dockerfile. Only the Trusted toolchain sources
-# and the verifier entrypoint are needed; never ship the repository history or
-# the test/tooling trees into the image.
+# Build-context filter shared by verifier/Dockerfile (root context) and
+# action/Dockerfile (root context). Both builds need the Python package trees,
+# the Lean extractor sources and the action scripts, so only repository history,
+# caches and test material are excluded here. Images never COPY what they do not
+# need, so a slightly larger context does not change the resulting layers.
 .git
 .github
 tests
-docs
-action
-worker
-translator
-spec
-papers
 trajectories
+papers
+docs
 **/.lake
 **/__pycache__
+**/*.pyc
 **/*.olean
 **/*.ilean
-lean_meta/rosettalean_meta
-README.md
+**/*.trace
 AUTHORS.md
+sbom.json
+.rosettalean

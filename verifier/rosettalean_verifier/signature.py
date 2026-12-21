@@ -175,10 +175,25 @@ def _qualified(namespaces: list[str], name: str) -> str:
     return f"{prefix}.{name}" if prefix else name
 
 
-def parse_declarations(source: str, *, include_defs: bool = False) -> list[Declaration]:
+def parse_declarations(
+    source: str,
+    *,
+    include_defs: bool = False,
+    kinds: frozenset[str] | set[str] | None = None,
+) -> list[Declaration]:
     """Parse top-level declarations with their namespace-qualified names and
-    token-normalised signatures."""
+    token-normalised signatures.
+
+    *kinds* selects which declaration keywords are collected (default: theorems and
+    lemmas, plus `def` when *include_defs* is set). The kernel axiom audit passes a
+    wider set so that a `def`/`axiom`/`instance` cannot hide a placeholder proof
+    from the `#print axioms` audit."""
     tokens = code_tokens(tokenize(source))
+    selected_kinds = (
+        frozenset(kinds)
+        if kinds is not None
+        else (_SNAPSHOT_KINDS | {"def"} if include_defs else _SNAPSHOT_KINDS)
+    )
     decls: list[Declaration] = []
     # Stack of open scopes; True marks a namespace (which prefixes names),
     # False marks a section (which does not). Dotted namespaces are pushed
@@ -235,7 +250,7 @@ def parse_declarations(source: str, *, include_defs: bool = False) -> list[Decla
             close_scope(target)
             i = name_idx + 1 if target is not None else i + 1
             continue
-        if tok.kind == "ident" and (tok.value in _SNAPSHOT_KINDS or (include_defs and tok.value == "def")):
+        if tok.kind == "ident" and tok.value in selected_kinds:
             name_idx = i + 1
             if name_idx >= len(tokens):
                 break
@@ -244,7 +259,13 @@ def parse_declarations(source: str, *, include_defs: bool = False) -> list[Decla
                 i += 1
                 continue
             sig_end, body_started = _declaration_end(tokens, name_idx)
-            if sig_end >= len(tokens) - 1:
+            if not body_started:
+                # A body-less declaration (an axiom or a bare opaque) is complete at
+                # its signature. Scanning for a body from the next token would start
+                # *on* the following declaration and swallow it, hiding a def or a
+                # theorem from the kernel audit and from the signature snapshot.
+                body_end = sig_end
+            elif sig_end >= len(tokens) - 1:
                 body_end = len(tokens) - 1
             else:
                 body_end = _body_end(tokens, sig_end + 1)
@@ -273,6 +294,20 @@ def parse_declarations(source: str, *, include_defs: bool = False) -> list[Decla
             continue
         i += 1
     return decls
+
+
+AUDITABLE_DECLARATION_KINDS = frozenset({"theorem", "lemma", "def", "abbrev", "instance", "axiom", "opaque"})
+
+
+def audit_declarations(source: str) -> list[Declaration]:
+    """Declarations the kernel axiom audit must cover.
+
+    The audit used to be limited to `theorem`/`lemma`, which let a plain
+    `def bad : False := by sorry` (with the sorry warning suppressed) pass an
+    otherwise clean admission (red-team P1). Everything that can introduce an
+    axiom dependency in the compiled module is audited instead.
+    """
+    return parse_declarations(source, kinds=AUDITABLE_DECLARATION_KINDS)
 
 
 def _snippet(text: str, line: int) -> str:

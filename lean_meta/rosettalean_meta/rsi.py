@@ -59,6 +59,9 @@ RULE_CROSS_BRANCH_BRIDGE = "cross_branch_bridge"
 RULE_HUMAN_ANCHOR_DISTANCE = "human_anchor_distance"
 RULE_TRIVIAL_IDENTITY = "trivial_identity"
 
+CONJECTURE_RSI_LABEL = "task:conjecture-rsi"
+REFACTOR_COMPRESS_LABEL = "task:refactor-compress"
+
 _GAIN_EPSILON = 1e-12
 _DOMAIN_SEPARATORS = re.compile(r"[_\s-]+")
 
@@ -589,6 +592,7 @@ def evaluate_rsi(
     target_ids: Iterable[str] | None = None,
     applies_to_labels: Iterable[str] | None = None,
     labels: Iterable[str] | None = None,
+    unchanged_source_dependencies: Iterable[str] = (),
 ) -> RsiReport:
     """Evaluate every RSI gate for one DAG and return a structured report.
 
@@ -631,12 +635,25 @@ def evaluate_rsi(
 
     configured_labels = [str(label) for label in (applies_to_labels or []) if str(label).strip()]
     active_labels = [str(label) for label in (labels or []) if str(label).strip()]
+    configured_cf = {label.casefold() for label in configured_labels}
+    active_cf = {label.casefold() for label in active_labels}
     # P1-1: RSI gates are opt-in by PR/issue label. Without labels the caller is
     # explicitly out of scope only when it supplied an empty list; callers that
     # pass None keep the historical unconditional behaviour (CLI/tests).
     in_scope = True
-    if labels is not None and configured_labels:
-        in_scope = bool({label.casefold() for label in active_labels} & {label.casefold() for label in configured_labels})
+    if labels is not None and configured_cf:
+        in_scope = bool(active_cf & configured_cf)
+    matched_cf = (active_cf & configured_cf) if (labels is not None and configured_cf) else active_cf
+    refactor_only = (
+        in_scope
+        and labels is not None
+        and REFACTOR_COMPRESS_LABEL in matched_cf
+        and (
+            matched_cf == {REFACTOR_COMPRESS_LABEL}
+            if configured_cf
+            else CONJECTURE_RSI_LABEL not in active_cf
+        )
+    )
 
     requested_targets = (
         [str(target) for target in target_ids] if target_ids is not None else None
@@ -644,6 +661,7 @@ def evaluate_rsi(
     effective_targets = requested_targets if requested_targets is not None else _target_ids(dag)
     anchor_ids = sorted({str(anchor) for anchor in anchors}) if anchors is not None else []
     violations: list[RsiViolation] = []
+    out_of_scope: list[dict[str, Any]] = []
 
     # -- compression gain ---------------------------------------------------
     compression: dict[str, Any] = {
@@ -746,6 +764,17 @@ def evaluate_rsi(
         else:
             if cross_violation is None:
                 cross["status"] = "passed"
+                if refactor_only:
+                    cross["scope"] = "refactor_single_branch"
+            elif refactor_only:
+                # Single-domain [Refactor-Compress] PRs optimize existing modules
+                # inside one branch; cross-branch synthesis is informational only,
+                # while compression_gain, human_anchor_distance, and trivial_identity
+                # remain strictly enforced.
+                cross["status"] = "informational"
+                cross["scope"] = "refactor_single_branch"
+                cross["reason"] = cross_violation.message
+                out_of_scope.append(cross_violation.to_dict())
             else:
                 cross["status"] = "failed"
                 violations.append(cross_violation)
@@ -792,7 +821,18 @@ def evaluate_rsi(
 
     # -- trivial identities -------------------------------------------------
     trivial_ids = trivial_identities(dag)
+    # A short tactic in an already verified import (e.g. "by ring") says
+    # nothing about the size of the elaborated proof. Keep the full graph
+    # for scoring and all other gates. Never exempt the proposed roots.
+    unchanged = set(unchanged_source_dependencies)
+    inherited = []
+    if dag.get("generator", {}).get("backend") == "source-heuristic":
+        roots = {node["id"] for node in dag["nodes"] if node.get("is_root")}
+        roots.add(dag.get("target", {}).get("name"))
+        inherited = sorted((set(trivial_ids) & unchanged) - roots)
+        trivial_ids = sorted(set(trivial_ids) - set(inherited))
     trivial: dict[str, Any] = {
+        "unchanged_source_dependencies": inherited,
         "status": "passed",
         "policy": policy,
         "node_ids": trivial_ids,
@@ -822,7 +862,6 @@ def evaluate_rsi(
         )
 
     scoped_rules = {RULE_COMPRESSION_GAIN, RULE_CROSS_BRANCH_BRIDGE, RULE_HUMAN_ANCHOR_DISTANCE}
-    out_of_scope: list[dict[str, Any]] = []
     if not in_scope:
         # P1-1: an ordinary [Prove-Sorry]/[Formalize]/seed PR only receives
         # informational RSI metrics; it must never be blocked by the scope-bound
@@ -853,6 +892,7 @@ def evaluate_rsi(
             "in_scope": True,
             "applies_to_labels": configured_labels,
             "labels": active_labels,
+            "mode": "refactor_single_branch" if refactor_only else "full",
         }
     details: dict[str, Any] = {
         "target": (dag.get("target") or {}).get("name"),

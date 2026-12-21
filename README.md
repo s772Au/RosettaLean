@@ -6,7 +6,7 @@ toolchain.**
 
 RosettaLean is a *protocol and tooling layer*, not a corpus. It does not host
 mathematics; it makes zero-server (GitHub-native) mathematics repositories such as
-[OpenPolymath](https://github.com/OpenPolymath) possible by defining how paired
+[OpenPolymath](https://github.com/s772Au/OpenPolyMath) possible by defining how paired
 informal/formal artifacts, Proof DAGs, claim locks, sandboxed admission and
 contribution scoring interact.
 
@@ -55,10 +55,18 @@ contribution scoring interact.
 
 ```bash
 python -m pip install -e ".[dev]"
-pytest                                  # 410 tests (409 on Windows without Lean)
+pytest                                  # 483 tests (Lean and symlink checks require platform support)
 ```
 
-Local checks on a downstream repository:
+Use Linux or WSL2 with Docker for kernel checks. Windows supports the Python
+tools and static checks. Install Lean in the environment that runs Lake.
+
+For a downstream PR, commit each changed Lean file with its matching Markdown
+narrative. Include at least one contributor even for an open proof. Generate
+`change.diff` with `git diff origin/main...HEAD > change.diff`. The manifest
+command validates configuration only. The PR command checks the repository
+pins. Omit `--skip-compile` for kernel verification. The composite Action adds
+the contribution preview and can enforce attribution freshness.
 
 ```bash
 rosettalean-verify manifest --config rosettalean.toml
@@ -200,7 +208,7 @@ and an expired lease never deadlocks the issue.
 ## Reusable GitHub Action
 
 ```yaml
-- uses: rosettalean/rosettalean/action@v1
+- uses: s772Au/RosettaLean/action@<reviewed-40-character-commit-sha>
   with:
     mode: verify                    # verify | claim | claim-gc | attribution-sync
     config: rosettalean.toml
@@ -233,7 +241,7 @@ the trajectory hash that links the proof to its generation evidence.
 ## Development
 
 ```bash
-pytest -q                 # 410 tests (409 on Windows without Lean); no network, no Docker
+pytest -q                 # 483 tests (Lean and symlink checks require platform support); no network, no Docker
 cd lean_meta && lake build  # Lean 4.36.0 extractor build (verified under WSL2)
 docker build -f verifier/Dockerfile -t rosettalean/verifier:0.1.0 .
 ```

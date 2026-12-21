@@ -5,7 +5,7 @@ Docker and without a Lean toolchain** (the Lean build test skips itself when `la
 is absent).
 
 ```bash
-pytest -q                 # 410 tests, ~46s in WSL; 409 on Windows (Lean build test skipped)
+pytest -q                 # 483 tests (Lean and symlink checks require platform support); ~6min on a loaded Windows host
 pytest tests/test_preflight.py -q -k forbidden
 ```
 
@@ -35,6 +35,11 @@ pytest tests/test_preflight.py -q -k forbidden
 | `test_driver.py` | Windows path normalisation, content-addressed build cache, graceful degradation without `lake` |
 | `test_rsi.py` | compression gain, cross-branch bridge, human-anchor BFS, trivial-identity policy, `rsi` CLI |
 | `test_action_modes.py` | action `claim`/`claim-gc`/`attribution-sync`/`summarize` against a GitHub REST mock; RSI integration |
+| `test_round2.py` | contract v1.1 hardening regressions: forged-claim leases, pagination, kernel-type requirement, protected build artifacts, RSI label scoping |
+| `test_round3.py` | round-3 runtime close-out regressions: container entrypoint behaviour, image-baked RosettaLeanMeta, attribution-sync SBOM/AUTHORS regeneration, trajectory merge |
+| `test_docs_consistency.py` | the published documents cannot drift from the implementation: repository paths, documented CLI commands and flags, published test count, action interface, documented Dockerfiles, toolchain pins, test coverage map |
+| `test_round5.py` | fail-closed admission: an unterminated interpolated string is rejected instead of hiding its tail, the original red-team char-literal desync payload keeps both a new axiom pair and an injected verified pair visible, the independent text scanner disagrees loudly when the tokenizer goes blind, `warn.*` warning suppression and import-line swallowing are rejected, the kernel axiom audit covers def/abbrev/instance/axiom/opaque, and `[verifier]` manifest extras reach preflight, the CLI and the action |
+| `test_protected_overlay.py` | built-in protected paths are always enforced on top of `collaboration.protected_files` (explicit replacement lists cannot weaken them), custom patterns still apply, overlapping patterns do not duplicate violations, maintainers remain exempt, malformed lists still fail schema validation, and the Action's static admission applies the same overlay |
 
 ## Fixtures
 

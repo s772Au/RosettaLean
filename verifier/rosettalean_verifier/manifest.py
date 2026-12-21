@@ -114,7 +114,16 @@ def _apply_defaults(raw: dict[str, Any]) -> dict[str, Any]:
     collab.setdefault("verified_label", "status:verified")
     collab.setdefault("require_maintainer_for_protected_files", True)
     collab.setdefault("maintainer_handles", [])
-    collab.setdefault("protected_files", list(DEFAULT_PROTECTED_PATTERNS))
+    if "protected_files" not in collab:
+        collab["protected_files"] = list(DEFAULT_PROTECTED_PATTERNS)
+    else:
+        # spec/security.md §2.3: the built-in paths are always protected and
+        # collaboration.protected_files adds extra globs; an explicit list can
+        # never replace (weaken) the built-in set. Leave malformed values for
+        # schema validation to reject unchanged.
+        configured = collab["protected_files"]
+        if isinstance(configured, list) and configured and all(isinstance(pattern, str) for pattern in configured):
+            collab["protected_files"] = list(dict.fromkeys([*DEFAULT_PROTECTED_PATTERNS, *configured]))
     attribution = raw.setdefault("attribution", {})
     attribution.setdefault("weights", DEFAULT_WEIGHTS.as_dict())
     attribution.setdefault("max_proof_nodes", 250000)
@@ -328,6 +337,30 @@ class Manifest:
     @property
     def worker_settings(self) -> dict[str, Any]:
         return dict(self.raw["worker"])
+
+    def rule_set(self):
+        """Build the admission RuleSet from the manifest.
+
+        The default rules are data; downstream repositories extend them through
+        the [verifier] table (forbidden identifiers/namespaces/attributes/imports,
+        shadowed names, disabled rule ids) without patching the verifier.
+        """
+        from .rules import RuleSet
+
+        settings = self.verifier_settings
+
+        def _tuple(key: str) -> tuple[str, ...]:
+            value = settings.get(key) or []
+            return tuple(str(item).strip() for item in value if str(item).strip())
+
+        return RuleSet(
+            extra_forbidden_identifiers=_tuple("forbidden_identifiers"),
+            extra_forbidden_namespaces=_tuple("forbidden_namespaces"),
+            extra_forbidden_attributes=_tuple("forbidden_attributes"),
+            extra_forbidden_import_prefixes=_tuple("forbidden_import_prefixes"),
+            extra_shadowed_names=_tuple("shadowed_names"),
+            disabled_rule_ids=_tuple("disabled_rule_ids"),
+        )
 
     def is_maintainer(self, handle: str) -> bool:
         lowered = handle.casefold().lstrip("@")

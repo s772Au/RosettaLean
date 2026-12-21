@@ -12,6 +12,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -188,12 +189,184 @@ def _compute_rsi_anchors(dag: dict, manifest, target_files: list[str], index: di
     return anchors
 
 
-def _base_dag_for_rsi(manifest, base_sha: str, lean_targets: list[str], head_report: dict):
+def _chmod_tree_readable(root: Path) -> None:
+    """Ensure staged base files/dirs are readable by the UID 1000 sandbox user."""
+    try:
+        os.chmod(root, 0o755)
+    except OSError:
+        pass
+    for dirpath, dirnames, filenames in os.walk(root):
+        for dirname in dirnames:
+            try:
+                os.chmod(Path(dirpath) / dirname, 0o755)
+            except OSError:
+                pass
+        for filename in filenames:
+            try:
+                os.chmod(Path(dirpath) / filename, 0o644)
+            except OSError:
+                pass
+
+
+def _safe_stage_destination(scratch: Path, relative: str) -> Path:
+    norm = relative.replace("\\", "/").lstrip("/")
+    if not norm or norm == ".." or norm.startswith("../") or "/../" in norm:
+        raise ValueError(f"unsafe relative path in base checkout: {relative!r}")
+    scratch_root = scratch.resolve()
+    dest = (scratch_root / norm).resolve()
+    if dest != scratch_root and scratch_root not in dest.parents:
+        raise ValueError(f"path escapes staging directory: {relative!r}")
+    return dest
+
+
+def _export_base_files_from_git(
+    scratch: Path,
+    base_sha: str,
+    paths: list[str],
+    theorems_root: str,
+) -> bool:
+    """Export Lean workspace files at *base_sha* without materializing symlinks."""
+    if not base_sha or not paths:
+        return False
+    listed = subprocess.run(
+        ["git", "ls-tree", "-r", "-z", "--full-tree", base_sha, "--", *paths],
+        cwd=str(ROOT),
+        capture_output=True,
+    )
+    if listed.returncode != 0:
+        return False
+    theorems_prefix = theorems_root.strip("/") + "/"
+    blobs: list[tuple[str, bytes]] = []
+    for entry in listed.stdout.split(b"\0"):
+        if not entry:
+            continue
+        meta, sep, rel_bytes = entry.partition(b"\t")
+        if not sep:
+            return False
+        parts = meta.split(b" ", 2)
+        if len(parts) != 3:
+            return False
+        mode, obj_type, sha = parts
+        rel = rel_bytes.decode("utf-8", "surrogateescape").replace("\\", "/").lstrip("/")
+        if mode == b"120000":
+            raise ValueError(f"base tree contains symbolic link at {rel}")
+        if obj_type != b"blob":
+            continue
+        if rel.startswith(theorems_prefix) and not rel.endswith(".lean"):
+            continue
+        _safe_stage_destination(scratch, rel)
+        blobs.append((rel, sha))
+    if not blobs:
+        return True
+    batch = subprocess.run(
+        ["git", "cat-file", "--batch"],
+        cwd=str(ROOT),
+        input=b"".join(sha + b"\n" for _, sha in blobs),
+        capture_output=True,
+    )
+    if batch.returncode != 0:
+        return False
+    data = batch.stdout
+    pos = 0
+    for rel, _ in blobs:
+        nl = data.find(b"\n", pos)
+        if nl < 0:
+            return False
+        header = data[pos:nl].decode("utf-8", "replace").split(" ")
+        if len(header) != 3 or header[1] != "blob":
+            return False
+        size = int(header[2])
+        start = nl + 1
+        end = start + size
+        if end > len(data):
+            return False
+        dest = _safe_stage_destination(scratch, rel)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(data[start:end])
+        pos = end + 1 if end < len(data) and data[end : end + 1] == b"\n" else end
+    return True
+
+
+def _stage_base_checkout(
+    scratch: Path,
+    manifest,
+    base_sha: str,
+    lean_path: str,
+    base_source: str,
+) -> None:
+    """Populate a clean, symlink-free base workspace directory for DAG extraction."""
+    workspace_files = [
+        "lean-toolchain",
+        "lakefile.toml",
+        "lakefile.lean",
+        "lake-manifest.json",
+        "rosettalean.toml",
+        *manifest.registration_files,
+    ]
+    stage_paths = list(dict.fromkeys([manifest.theorems_root, *workspace_files]))
+    exported = _export_base_files_from_git(
+        scratch, base_sha, stage_paths, manifest.theorems_root
+    )
+    if not exported:
+        source_root = ROOT / manifest.theorems_root
+        if source_root.is_symlink():
+            raise ValueError(f"symbolic link at {manifest.theorems_root}")
+        if source_root.is_dir():
+            for dirpath, dirnames, filenames in os.walk(source_root, followlinks=False):
+                for name in dirnames + filenames:
+                    candidate = Path(dirpath) / name
+                    if candidate.is_symlink():
+                        raise ValueError(f"symbolic link at {candidate.relative_to(ROOT)}")
+                for filename in filenames:
+                    if not filename.endswith(".lean"):
+                        continue
+                    src = Path(dirpath) / filename
+                    rel = src.relative_to(ROOT).as_posix()
+                    dest = _safe_stage_destination(scratch, rel)
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(src, dest)
+        for rel in list(dict.fromkeys(workspace_files)):
+            src = ROOT / rel
+            if src.is_symlink():
+                raise ValueError(f"symbolic link at {rel}")
+            if src.is_file():
+                dest = _safe_stage_destination(scratch, rel)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(src, dest)
+    target = _safe_stage_destination(scratch, lean_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(base_source, encoding="utf-8")
+    _chmod_tree_readable(scratch)
+
+
+def _head_extraction_backend(head_report: dict, lean_path: str) -> str:
+    module_backends = [
+        str(entry["backend"]).strip()
+        for entry in head_report.get("modules", [])
+        if str(entry.get("file")).replace("\\", "/") == lean_path and entry.get("backend")
+    ]
+    if "source-heuristic" in module_backends:
+        return "source-heuristic"
+    backend = str(head_report.get("backend") or "").strip()
+    if backend:
+        return backend
+    return module_backends[0] if module_backends else ""
+
+
+def _base_dag_for_rsi(
+    manifest,
+    base_sha: str,
+    lean_targets: list[str],
+    head_report: dict,
+    *,
+    backend: str = "source",
+    sandbox=None,
+):
     """Return (base_status, base_dag) so the compression gate can be evaluated.
 
     The gate is only meaningful for a verified base pair; it compares the head
     DAG against a DAG extracted from the *base* Lean source (git show), never
-    against the head checkout.
+    against the head checkout, and uses the same extraction backend as head.
     """
     if not base_sha or not lean_targets or len(lean_targets) != 1:
         return None, None
@@ -211,15 +384,31 @@ def _base_dag_for_rsi(manifest, base_sha: str, lean_targets: list[str], head_rep
     base_source = base_loader(lean_path)
     if base_source is None:
         return base_status, None
-    roots = [
+
+    head_backend = _head_extraction_backend(head_report, lean_path)
+    use_lean_sandbox = (
+        backend in ("auto", "lean")
+        and sandbox is not None
+        and head_backend != "source-heuristic"
+    )
+    if not use_lean_sandbox and head_backend in ("lean-meta-docker", "lean-meta"):
+        head_report["warnings"].append(
+            f"RSI compression gate skipped: head used {head_backend!r} without an active sandbox for base"
+        )
+        return base_status, None
+
+    base_decls = parse_declarations(base_source, include_defs=True)
+    base_decl_names = {declaration.name for declaration in base_decls}
+    head_roots = [
         str(entry["root"])
         for entry in head_report.get("modules", [])
         if str(entry.get("file")).replace("\\", "/") == lean_path and entry.get("root")
     ]
+    roots = [root for root in head_roots if root in base_decl_names]
     if not roots:
         roots = [
             declaration.name
-            for declaration in parse_declarations(base_source, include_defs=True)
+            for declaration in base_decls
             if declaration.kind in ("theorem", "lemma")
         ][:1]
     if not roots:
@@ -229,33 +418,83 @@ def _base_dag_for_rsi(manifest, base_sha: str, lean_targets: list[str], head_rep
         return base_status, None
     scratch = Path(tempfile.mkdtemp(prefix="rosettalean-rsi-base-"))
     try:
-        source_root = ROOT / manifest.theorems_root
-        if source_root.is_dir():
-            shutil.copytree(source_root, scratch / manifest.theorems_root)
-        target = scratch / lean_path
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(base_source, encoding="utf-8")
+        try:
+            _stage_base_checkout(scratch, manifest, base_sha, lean_path, base_source)
+        except Exception as exc:  # noqa: BLE001 - a staged-checkout error skips the comparison
+            head_report["warnings"].append(f"RSI base checkout staging failed: {exc}")
+            return base_status, None
         base_dags: list[dict] = []
         for root in roots:
             try:
-                base_dags.append(
-                    extract_dag_from_source(
+                if use_lean_sandbox:
+                    extraction = extract_artifacts(
                         root=scratch,
                         lean_file=lean_path,
                         lean_name=str(root),
+                        backend=backend,
                         theorems_root=manifest.theorems_root,
                         toolchain=manifest.toolchain,
+                        sandbox=sandbox,
+                        deps_root=ROOT,
                     )
-                )
+                    if extraction.warnings:
+                        head_report["warnings"].extend(extraction.warnings)
+                    if extraction.backend == "source-heuristic" or (
+                        head_backend and extraction.backend != head_backend
+                    ):
+                        head_report["warnings"].append(
+                            f"RSI compression gate skipped for {root}: base DAG backend "
+                            f"{extraction.backend!r} does not match head backend "
+                            f"{(head_backend or 'lean-meta-docker')!r}"
+                        )
+                        return base_status, None
+                    base_dags.append(extraction.dag)
+                else:
+                    base_dags.append(
+                        extract_dag_from_source(
+                            root=scratch,
+                            lean_file=lean_path,
+                            lean_name=str(root),
+                            theorems_root=manifest.theorems_root,
+                            toolchain=manifest.toolchain,
+                        )
+                    )
             except Exception as exc:  # noqa: BLE001 - a missing base DAG is a skip
                 head_report["warnings"].append(
                     f"RSI base DAG extraction failed for {root}: {exc}"
                 )
+                if use_lean_sandbox:
+                    return base_status, None
         if not base_dags:
             return base_status, None
         return base_status, base_dags[0] if len(base_dags) == 1 else merge_dags(base_dags)
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
+
+
+def _verified_imports(dag: dict, lean_targets: list[str]) -> set[str]:
+    """Identify byte-identical verified imports for a source-only preview."""
+    if dag.get("generator", {}).get("backend") != "source-heuristic":
+        return set()
+    verified = {}
+    result = set()
+    for node in dag["nodes"]:
+        if node.get("layer") != "project" or node.get("is_root"):
+            continue
+        path = _module_lean_path(node.get("module"))
+        if not path or path in lean_targets:
+            continue
+        if path not in verified:
+            original = base_loader(path)
+            doc = base_loader(path[:-5] + ".md")
+            parsed = parse_frontmatter_text(doc) if doc else None
+            verified[path] = bool(
+                original and original == head_loader(path) and parsed and parsed.ok
+                and parsed.mapping.get("status") == "verified"
+            )
+        if verified[path]:
+            result.add(node["id"])
+    return result
 
 
 def main() -> int:
@@ -401,7 +640,12 @@ def main() -> int:
         report["warnings"].append(f"RSI anchor index unavailable: {exc}")
     anchors = _compute_rsi_anchors(dag, manifest, lean_targets, module_index)
     base_status, base_dag = _base_dag_for_rsi(
-        manifest, os.environ.get("BASE_SHA", "").strip(), lean_targets, report
+        manifest,
+        os.environ.get("BASE_SHA", "").strip(),
+        lean_targets,
+        report,
+        backend=backend,
+        sandbox=sandbox,
     )
     try:
         rsi_result = evaluate_rsi(
@@ -415,6 +659,7 @@ def main() -> int:
             anchors=anchors,
             applies_to_labels=manifest.rsi_applies_to_labels,
             labels=_event_labels(),
+            unchanged_source_dependencies=_verified_imports(dag, lean_targets),
         )
     except RsiError as exc:
         report["rsi"] = {
@@ -553,4 +798,11 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except Exception as exc:
+        write_json("attribution.json", {
+            "ok": False, "stage": "attribution",
+            "violations": [{"rule": "attribution_error", "message": type(exc).__name__}],
+        })
+        raise

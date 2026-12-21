@@ -16,7 +16,9 @@ Search order for the config file:
 from __future__ import annotations
 
 import os
-import stat
+import csv
+import subprocess
+import tempfile
 import sys
 import tomllib
 from dataclasses import dataclass, field
@@ -306,11 +308,28 @@ class WorkerConfig:
         if target is None:
             raise ConfigError("no destination path for the configuration")
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(self.to_toml(), encoding="utf-8")
+        # Apply permissions before writing credentials. A failed save leaves the
+        # previous configuration untouched. mkstemp creates POSIX files as 0600.
+        fd, name = tempfile.mkstemp(dir=target.parent, prefix=".worker-", suffix=".tmp")
+        temp = Path(name)
         try:
-            os.chmod(target, stat.S_IRUSR | stat.S_IWUSR)
-        except OSError:  # pragma: no cover - platforms without POSIX modes
-            pass
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                if os.name == "nt":
+                    system = Path(os.environ["SystemRoot"]) / "System32"
+                    identity = subprocess.check_output(
+                        [system / "whoami.exe", "/user", "/fo", "csv", "/nh"]
+                    ).decode("ascii", errors="replace")
+                    sid = next(csv.reader(identity.splitlines()))[1]
+                    subprocess.run(
+                        [system / "icacls.exe", temp, "/inheritance:r", "/grant:r", f"*{sid}:F"],
+                        check=True, stdout=subprocess.DEVNULL,
+                    )
+                stream.write(self.to_toml())
+            os.replace(temp, target)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise ConfigError(f"could not securely save {target}: {exc}") from exc
+        finally:
+            temp.unlink(missing_ok=True)
         self.path = target
         return target
 

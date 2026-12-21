@@ -346,6 +346,7 @@ def extract_with_sandbox(
     meta_lib_dir: str | Path | None = None,
     timeout: float = 900.0,
     theorems_root: str = "theorems",
+    deps_root: str | Path | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """Extract the DAG and proof tree inside the Docker sandbox.
 
@@ -358,14 +359,19 @@ def extract_with_sandbox(
     if not source_path.is_file():
         raise LeanMetaError(f"target Lean file not found: {lean_file}")
     source = source_path.read_text(encoding="utf-8")
+    extract_kwargs: dict[str, Any] = {
+        "meta_lib_dir": meta_lib_dir,
+        "timeout": timeout,
+    }
+    if deps_root is not None:
+        extract_kwargs["deps_root"] = deps_root
     dag, tree = sandbox.extract_dag_tree(
         root,
         lean_file,
         source,
         lean_name,
         local_names,
-        meta_lib_dir=meta_lib_dir,
-        timeout=timeout,
+        **extract_kwargs,
     )
     dag.setdefault("generator", {})["backend"] = "lean-meta-docker"
     dag = _normalize_lean_dag(dag, root=root, lean_file=lean_file, lean_name=lean_name, theorems_root=theorems_root)
@@ -406,6 +412,7 @@ def extract_artifacts(
     timeout: float = 900.0,
     sandbox=None,
     meta_lib_dir: str | Path | None = None,
+    deps_root: str | Path | None = None,
 ) -> ExtractionResult:
     """Extract a DAG (and proof tree when possible) honouring the backend request.
 
@@ -445,6 +452,7 @@ def extract_artifacts(
                 meta_lib_dir=meta_lib_dir,
                 timeout=timeout,
                 theorems_root=theorems_root,
+                deps_root=deps_root,
             )
             dag.setdefault("generator", {})["backend"] = "lean-meta-docker"
             return ExtractionResult(dag=dag, proof_tree=tree, backend="lean-meta-docker", warnings=warnings)

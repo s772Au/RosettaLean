@@ -420,3 +420,79 @@ def test_registration_files_may_be_modified_without_being_paired(repo_root, tmp_
         base_loader=lambda path: "import OpenPolymath.NumberTheory\n",
     )
     assert [violation.rule for violation in report.violations] == []
+    assert report.pairs_checked == 0
+
+
+def test_check_pr_counts_unique_changed_pairs(tmp_path) -> None:
+    root = write_repo(tmp_path / "repo", {}, manifest=manifest_text())
+    make_pair(root)
+    manifest = Manifest.load(root / "rosettalean.toml")
+    old_lean = (root / LEAN_PATH).read_text(encoding="utf-8")
+    new_lean = old_lean + "\n-- refactor\n"
+    old_doc = (root / DOC_PATH).read_text(encoding="utf-8")
+    new_doc = old_doc + "\nRefactored notes.\n"
+    (root / LEAN_PATH).write_text(new_lean, encoding="utf-8")
+    (root / DOC_PATH).write_text(new_doc, encoding="utf-8")
+
+    single_diff = unified_diff(LEAN_PATH, old_lean, new_lean) + unified_diff(DOC_PATH, old_doc, new_doc)
+    single_report = check_pr(
+        parse_diff(single_diff),
+        loader=lambda path: (root / path).read_text(encoding="utf-8") if (root / path).is_file() else None,
+        manifest=manifest,
+    )
+    assert single_report.ok, [v.render() for v in single_report.violations]
+    assert single_report.pairs_checked == 1
+
+    # A second paired module in the same PR increments pairs_checked to 2.
+    second_lean_path = "theorems/algebra/ring_id.lean"
+    second_doc_path = "theorems/algebra/ring_id.md"
+    second_doc = (
+        old_doc.replace(THEOREM_ID, "openpolymath.algebra.ring_id")
+        .replace(LEAN_PATH, second_lean_path)
+        .replace("domain: number_theory", "domain: algebra")
+    )
+    (root / "theorems" / "algebra").mkdir(parents=True, exist_ok=True)
+    (root / second_lean_path).write_text(LEAN_MODULE_PROVED, encoding="utf-8")
+    (root / second_doc_path).write_text(second_doc, encoding="utf-8")
+    (root / "trajectories" / "algebra").mkdir(parents=True, exist_ok=True)
+    (root / "trajectories" / "algebra" / "ring_id.jsonl").write_bytes(trajectory_bytes())
+    two_diff = (
+        single_diff
+        + unified_diff(second_lean_path, "", LEAN_MODULE_PROVED, old_path="/dev/null")
+        + unified_diff(second_doc_path, "", second_doc, old_path="/dev/null")
+    )
+    two_report = check_pr(
+        parse_diff(two_diff),
+        loader=lambda path: (root / path).read_text(encoding="utf-8") if (root / path).is_file() else None,
+        manifest=manifest,
+    )
+    assert two_report.ok, [v.render() for v in two_report.violations]
+    assert two_report.pairs_checked == 2
+
+    # Missing paired doc update or orphan doc update each still count 1 checked pair.
+    lean_only_report = check_pr(
+        parse_diff(unified_diff(LEAN_PATH, old_lean, new_lean)),
+        loader=lambda path: (root / path).read_text(encoding="utf-8") if (root / path).is_file() else None,
+        manifest=manifest,
+    )
+    assert lean_only_report.pairs_checked == 1
+    doc_only_report = check_pr(
+        parse_diff(unified_diff(DOC_PATH, old_doc, new_doc)),
+        loader=lambda path: (root / path).read_text(encoding="utf-8") if (root / path).is_file() else None,
+        manifest=manifest,
+    )
+    assert doc_only_report.pairs_checked == 1
+
+
+def test_custom_root_and_malformed_layout(repo) -> None:
+    root, _ = repo
+    (root / "theorems").rename(root / "thms")
+    config = root / "rosettalean.toml"
+    config.write_text(manifest_text().replace('theorems_root = "theorems"', 'theorems_root = "thms"'), encoding="utf-8")
+    manifest = Manifest.load(config)
+    md = root / DOC_PATH.replace("theorems/", "thms/")
+    md.write_text(md.read_text(encoding="utf-8").replace(LEAN_PATH, LEAN_PATH.replace("theorems/", "thms/")), encoding="utf-8")
+    report = check_repository(root, manifest)
+    assert report.ok and report.pairs_checked == 1, report.violations
+    (root / "thms/flat.lean").write_text(LEAN_MODULE_PROVED, encoding="utf-8")
+    assert [v.rule for v in check_repository(root, manifest).violations] == ["pair_layout"]
