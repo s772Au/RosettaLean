@@ -231,7 +231,7 @@ It emits the four stable outputs and a job summary:
 
 ```bash
 docker build -f action/Dockerfile -t rosettalean/action:0.1.0 .
-docker run --rm -e GITHUB_WORKSPACE=/github/workspace -v "$PWD:/github/workspace" rosettalean/action:0.1.0
+docker run --rm --user "$(id -u):$(id -g)" -e GITHUB_WORKSPACE=/github/workspace -v "$PWD:/github/workspace" rosettalean/action:0.1.0
 ```
 
 Set `IS_PR=true`, `BASE_SHA` and `HEAD_SHA` with both commits present to check a PR.
